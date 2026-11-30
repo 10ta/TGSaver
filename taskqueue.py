@@ -435,7 +435,7 @@ class Runner:
         job.tweet = tw
         if job.extra is None or job.extra.get("kind") != "tweet":
             job.extra = tweet.plan(tw, mode=job.prefs.tweet_mode,
-                                   show_name=job.prefs.tw_name)
+                                   show=job.prefs.tweet_show())
 
         if lane == "fast" and job.extra["mode"] == "preview" \
                 and job.prefs.tweet_mode == "auto" and not job.extra.get("checked"):
@@ -613,7 +613,7 @@ class Runner:
                 await db.update_task(job.task_id, extra=json.dumps(job.extra))
 
             job.extra, media = tweet.plan_batch([t for _, t in take], skipped,
-                                                show_name=job.prefs.tw_name)
+                                                show=job.prefs.tweet_show())
             if rest_done:
                 job.extra = {**job.extra, "rest_done": True}
             job.tweet = tweet.Tweet(
@@ -680,7 +680,7 @@ class Runner:
         async with POOL.using(suid):
             units = await self._grab_units(client, links, done)
             final, note = await assemble.compose(
-                client, relay_ch, units, show_source=job.prefs.tg_source)
+                client, relay_ch, units, show=job.prefs.tg_show())
         split = note == assemble.SPLIT_NOTE
         if skipped:
             note = f"{note} 其中 {skipped} 条取不到。".strip()
@@ -745,7 +745,7 @@ class Runner:
         job.extra["checked"] = True
         if verdict == "missing":
             log.info("task=%s %s，改发原始媒体", job.task_id, why)
-            job.extra = {**tweet.plan(tw, mode="media", show_name=job.prefs.tw_name),
+            job.extra = {**tweet.plan(tw, mode="media", show=job.prefs.tweet_show()),
                          "checked": True}
             await self._say(job, f"{why}，改为发送原始媒体…")
 

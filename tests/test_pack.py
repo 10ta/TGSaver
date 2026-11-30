@@ -239,7 +239,7 @@ async def test_caption_with_source_when_enabled():
     bot = FakeBot()
     items = [Item(1, "photo", "a", "你好", src_key="c1", src_name="某频道", src_tag="#ch"),
              Item(2, "photo", "b", src_key="c1", src_name="某频道", src_tag="#ch")]
-    await pack.build(bot, -100, items, show_source=True)
+    await pack.build(bot, -100, items, show=tweet.SHOW_ALL)
     cap = bot.of("group")[0][2][0].caption
     assert cap == "<blockquote><b>某频道</b> :\n1 : 你好</blockquote>\n1-2 · #ch"
 

@@ -4,9 +4,12 @@
 推文形态的默认值来自 .env 的 TWEET_MODE，所以老配置照样有效。
 
     keep_spoiler  剧透        默认去掉。打开后原样保留媒体遮罩和文字剧透
-    tw_name       推文昵称    默认显示。关掉后引用块里只有正文
-    tg_source     TG 来源名   默认隐藏。组装 Telegram 消息时，说明里写不写
-                              来源的名字和 #用户名
+    cap_text      文案        ┐ 说明组装的四个部分，默认全开（= 原来的样子）。
+    cap_source    来源        │ 推文：正文 / 原帖链接 · #ID / 引用块里的昵称 / via 署名
+    cap_name      昵称        │ TG 组装：各条文字 / 1-4 · #用户名 / 来源名 / via 署名
+    cap_via       品牌 via    ┘ （cap_name 取代了旧的 tw_name，旧设置自动迁移）
+    tg_source     TG 来源名   默认隐藏。TG 组装时来源名和 #用户名的总闸，
+                              打开后再分别受「昵称」「来源」控制
     pack_delete   组装后删除  默认不删。/pack 之后删掉你转发来的原消息
     tweet_mode    推文形态    auto / preview / media 轮换
     fw 默认去向   只能清除；设置去向仍然用 `fw 去向`
@@ -33,10 +36,31 @@ TWEET_MODES = ("auto", "preview", "media")
 @dataclass(frozen=True)
 class Prefs:
     keep_spoiler: bool = False
-    tw_name: bool = True
+    cap_text: bool = True
+    cap_source: bool = True
+    cap_name: bool = True
+    cap_via: bool = True
     tg_source: bool = False
     pack_delete: bool = False
     tweet_mode: str = "auto"
+
+    def tweet_show(self) -> tweet.Show:
+        """推文说明里放哪几部分。"""
+        return tweet.Show(text=self.cap_text, source=self.cap_source,
+                          name=self.cap_name, via=self.cap_via)
+
+    def tg_show(self) -> tweet.Show:
+        """TG 组装说明里放哪几部分。来源名和 #用户名还要 TG 来源名打开。"""
+        return tweet.Show(text=self.cap_text,
+                          source=self.cap_source and self.tg_source,
+                          name=self.cap_name and self.tg_source,
+                          via=self.cap_via)
+
+
+CAP_KEYS = ("cap_text", "cap_source", "cap_name", "cap_via")
+BOOL_KEYS = ("keep_spoiler", *CAP_KEYS, "tg_source", "pack_delete")
+# 改过名的旧键 → 新键。库里存的、聊天里旧按钮上的都按新键处理
+RENAMED = {"tw_name": "cap_name"}
 
 
 def defaults() -> Prefs:
@@ -54,8 +78,12 @@ def _decode(raw) -> Prefs:
         log.warning("设置数据损坏，按默认值处理")
         return base
     names = {f.name: f.type for f in fields(Prefs)}
+    data = dict(data or {}) if isinstance(data, dict) else {}
+    for old, new in RENAMED.items():
+        if old in data:
+            data.setdefault(new, data.pop(old))
     clean = {}
-    for k, v in (data or {}).items():
+    for k, v in data.items():
         if k not in names:
             continue                        # 已废弃的项，忽略
         if k == "tweet_mode":
@@ -87,8 +115,10 @@ _MODE_TEXT = {"auto": "自动", "preview": "预览", "media": "原始媒体"}
 SETTING_TEXT = (
     "<b>⚙️ 设置</b>　点按钮切换，立即生效\n\n"
     "<b>剧透</b>　保留或去掉原消息的剧透遮罩和文字剧透，零流量\n"
-    "<b>推文昵称</b>　推文引用块里写不写昵称\n"
-    "<b>TG 来源名</b>　组装 Telegram 消息时，说明里写不写来源名和 #用户名\n"
+    "<b>说明组装</b>　推文和 TG 组装的说明里放哪几部分，默认全开\n"
+    "　文案＝正文　来源＝原帖链接 · #ID　昵称＝引用块里的名字　via＝末尾署名\n"
+    "<b>TG 来源名</b>　组装 Telegram 消息时写不写来源名和 #用户名（总闸，"
+    "打开后再看昵称、来源两个开关）\n"
     "<b>组装后删除</b>　/pack 之后删掉你转发来的原消息\n"
     "<b>推文形态</b>　自动：预览有媒体就发预览，没有就发原始媒体"
 )
@@ -98,9 +128,14 @@ def keyboard(p: Prefs, last_forward: str | None) -> InlineKeyboardMarkup:
     def btn(text: str, key: str) -> list[InlineKeyboardButton]:
         return [InlineKeyboardButton(text=text, callback_data=f"pf:{key}")]
 
+    def cap(text: str, key: str) -> InlineKeyboardButton:
+        mark = "✅" if getattr(p, key) else "⬜"
+        return InlineKeyboardButton(text=f"{mark} {text}", callback_data=f"pf:{key}")
+
     rows = [
         btn(f"剧透：{'保留' if p.keep_spoiler else '去掉'}", "keep_spoiler"),
-        btn(f"推文昵称：{'显示' if p.tw_name else '隐藏'}", "tw_name"),
+        [cap("文案", "cap_text"), cap("来源", "cap_source")],
+        [cap("昵称", "cap_name"), cap("via", "cap_via")],
         btn(f"TG 来源名：{'显示' if p.tg_source else '隐藏'}", "tg_source"),
         btn(f"组装后删除原消息：{'是' if p.pack_delete else '否'}", "pack_delete"),
         btn(f"推文形态：{_MODE_TEXT[p.tweet_mode]}", "tweet_mode"),
@@ -115,7 +150,8 @@ def toggle(p: Prefs, key: str) -> dict:
     if key == "tweet_mode":
         i = TWEET_MODES.index(p.tweet_mode)
         return {"tweet_mode": TWEET_MODES[(i + 1) % len(TWEET_MODES)]}
-    if key in ("keep_spoiler", "tw_name", "tg_source", "pack_delete"):
+    key = RENAMED.get(key, key)
+    if key in BOOL_KEYS:
         return {key: not getattr(p, key)}
     return {}
 

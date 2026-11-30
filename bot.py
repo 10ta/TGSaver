@@ -616,7 +616,7 @@ async def cmd_pack(m: Message, command: CommandObject) -> None:
     relay = await acl.relay_channel_for(uid)
     try:
         packed = await pack.build(m.bot, relay, items, keep_spoiler=p.keep_spoiler,
-                                  show_source=p.tg_source)
+                                  show=p.tg_show())
         await pack.deliver(m.bot, relay, m.chat.id, packed)
     except Exception as e:  # noqa: BLE001
         log.exception("组装失败")

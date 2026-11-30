@@ -47,6 +47,50 @@ FX_HOST = os.getenv("FXTWITTER_HOST", "fxtwitter.com").strip()
 SIGN_TEXT = os.getenv("TWEET_SIGNATURE_TEXT", "").strip()
 SIGN_URL = os.getenv("TWEET_SIGNATURE_URL", "").strip()
 
+
+@dataclass(frozen=True)
+class Show:
+    """说明文字里放哪几部分，对应 /setting 的四个开关，默认全开。
+
+    text    文案：正文
+    source  来源：「原帖链接 · #ID」那一行（TG 组装里是「1-4 · #用户名」）
+    name    昵称：引用块开头的昵称（TG 组装里是来源名）
+    via     品牌：末尾的 via 署名
+    """
+    text: bool = True
+    source: bool = True
+    name: bool = True
+    via: bool = True
+
+
+SHOW_ALL = Show()
+# 全关时文字 / 预览形态没法发空消息，退回只留原帖链接
+LINK_ONLY = Show(text=False, name=False, via=False)
+
+
+def _sign_html(show: Show) -> str:
+    """via 那一行；关掉或没配署名时返回空串。"""
+    if not (show.via and SIGN_TEXT):
+        return ""
+    sign = html.escape(SIGN_TEXT, quote=False)
+    if SIGN_URL:
+        sign = f'<a href="{html.escape(SIGN_URL, quote=True)}">{sign}</a>'
+    return f"via {sign}"
+
+
+def _sign_len(show: Show, has_body: bool) -> int:
+    """via 行占的长度，含前面空的那一行（前面没东西就不空行）。"""
+    if not (show.via and SIGN_TEXT):
+        return 0
+    return utf16_len(("\n\n" if has_body else "") + f"via {SIGN_TEXT}")
+
+
+def _with_sign(parts: list[str], show: Show) -> str:
+    sign = _sign_html(show)
+    if sign:
+        parts = parts + ["", sign] if parts else [sign]
+    return "\n".join(parts)
+
 # Bot API 按 URL 发送时 Telegram 服务器愿意去拉的上限。
 # 超过就只能由本机下载再上传。
 URL_PHOTO_MAX = 5 * 1024 * 1024
@@ -312,7 +356,7 @@ def id_tag(tw: Tweet) -> str:
     return to_hashtag(tw.screen_name)
 
 
-def build_html(tw: Tweet, limit: int, show_name: bool = True) -> tuple[str, bool]:
+def build_html(tw: Tweet, limit: int, show: Show = SHOW_ALL) -> tuple[str, bool]:
     """组装消息 HTML。超长时截断正文，返回 (html, 是否截断)。
 
     格式：
@@ -322,20 +366,21 @@ def build_html(tw: Tweet, limit: int, show_name: bool = True) -> tuple[str, bool
         via <a href="署名链接">署名</a>
 
     没有正文时引用块里只有「昵称 :」。
-    show_name=False（/setting 里关掉推文昵称）时引用块里只有正文，
-    没有正文就不要引用块。
+    show 里关掉的部分不写：关昵称时引用块里只有正文，没有正文就不要引用块；
+    关来源时没有原帖链接那一行；关 via 时没有署名。全关可能得到空串，
+    要发文字消息的调用方用 _text_html 兜底。
     超链接的 URL 不计入 Telegram 的长度限制，只有显示文字算。
     """
     name = tw.name.strip() or tw.screen_name
     tag = id_tag(tw)
-    text = tw.text.strip()
+    text = tw.text.strip() if show.text else ""
 
-    head_plain = (f"{name} :" + (" " if text else "")) if show_name else ""
-    last_plain = LINK_TEXT + (f" · {tag}" if tag else "")
-    sign_plain = f"\n\nvia {SIGN_TEXT}" if SIGN_TEXT else ""
-    has_quote = show_name or bool(text)
-    overhead = (utf16_len(head_plain) + (1 if has_quote else 0)
-                + utf16_len(last_plain) + utf16_len(sign_plain))
+    head_plain = (f"{name} :" + (" " if text else "")) if show.name else ""
+    last_plain = (LINK_TEXT + (f" · {tag}" if tag else "")) if show.source else ""
+    has_quote = show.name or bool(text)
+    overhead = (utf16_len(head_plain) + (1 if has_quote and show.source else 0)
+                + utf16_len(last_plain)
+                + _sign_len(show, has_quote or show.source))
     budget = max(limit - overhead, 0)
 
     truncated = False
@@ -343,7 +388,7 @@ def build_html(tw: Tweet, limit: int, show_name: bool = True) -> tuple[str, bool
         truncated = True
         text = _cut_utf16(text, max(budget - 1, 0)).rstrip() + "…"
 
-    if show_name:
+    if show.name:
         quote = f"<b>{html.escape(name, quote=False)}</b> :"
         if text:
             quote += " " + html.escape(text, quote=False)
@@ -351,19 +396,21 @@ def build_html(tw: Tweet, limit: int, show_name: bool = True) -> tuple[str, bool
         quote = html.escape(text, quote=False)
     parts = [f"<blockquote>{quote}</blockquote>"] if quote else []
 
-    last = f'<a href="{html.escape(tw.url, quote=True)}">{LINK_TEXT}</a>'
-    if tag:
-        last += " · " + html.escape(tag, quote=False)
-    parts.append(last)
-    if SIGN_TEXT:
-        sign = html.escape(SIGN_TEXT, quote=False)
-        if SIGN_URL:
-            sign = f'<a href="{html.escape(SIGN_URL, quote=True)}">{sign}</a>'
-        parts += ["", f"via {sign}"]
-    return "\n".join(parts), truncated
+    if show.source:
+        last = f'<a href="{html.escape(tw.url, quote=True)}">{LINK_TEXT}</a>'
+        if tag:
+            last += " · " + html.escape(tag, quote=False)
+        parts.append(last)
+    return _with_sign(parts, show), truncated
 
 
-def plan(tw: Tweet, mode: str | None = None, show_name: bool = True) -> dict:
+def _text_html(tw: Tweet, show: Show) -> str:
+    """要发成文字消息的正文。开关全关时消息不能是空的，只留原帖链接。"""
+    body, _ = build_html(tw, TEXT_LIMIT, show)
+    return body or build_html(tw, TEXT_LIMIT, LINK_ONLY)[0]
+
+
+def plan(tw: Tweet, mode: str | None = None, show: Show = SHOW_ALL) -> dict:
     """决定呈现形态，返回可以直接落库的描述。
 
     text        纯文字推文，一条消息，不带预览（预览只会把正文再显示一遍）
@@ -373,22 +420,21 @@ def plan(tw: Tweet, mode: str | None = None, show_name: bool = True) -> dict:
 
     mode 不给时按 TWEET_MODE（调度器会传入 /setting 里的值）。auto 在这里先按 preview 规划，
     由调度器在发送前检查预览，不行再用 mode="media" 重新规划。
+    show 是 /setting 里的四个说明开关。
     """
     mode = (mode or TWEET_MODE)
     base = {"kind": "tweet", "url": tw.url, "preview_url": tw.preview_url}
 
     if not tw.media:
-        body, _ = build_html(tw, TEXT_LIMIT, show_name)
-        return {**base, "mode": "text", "html": body, "caption": False}
+        return {**base, "mode": "text", "html": _text_html(tw, show), "caption": False}
 
     if mode != "media":
-        body, _ = build_html(tw, TEXT_LIMIT, show_name)
-        return {**base, "mode": "preview", "html": body, "caption": False}
+        return {**base, "mode": "preview", "html": _text_html(tw, show), "caption": False}
 
-    cap, cut = build_html(tw, CAPTION_LIMIT, show_name)
+    cap, cut = build_html(tw, CAPTION_LIMIT, show)
     if not cut:
         return {**base, "mode": "media", "html": cap, "caption": True}
-    body, _ = build_html(tw, TEXT_LIMIT, show_name)
+    body, _ = build_html(tw, TEXT_LIMIT, show)
     return {**base, "mode": "media_long", "html": body, "caption": False}
 
 
@@ -447,7 +493,7 @@ def _fair_caps(lengths: list[int], budget: int) -> list[int]:
 
 
 def build_batch_html(entries: list[tuple], limit: int,
-                     skipped: int = 0, show_name: bool = True) -> tuple[str, bool]:
+                     skipped: int = 0, show: Show = SHOW_ALL) -> tuple[str, bool]:
     """把多条推文拼成一条消息的说明文字。
 
     entries 是 [(Tweet, label)]，label 是这条推文的媒体在相册里的位置
@@ -461,6 +507,7 @@ def build_batch_html(entries: list[tuple], limit: int,
 
         via 署名
 
+    show 里关掉的部分不写。昵称和文案都关时引用块整个省掉（只剩序号没有意义）。
     返回 (html, 是否装得下)。装不下指固定部分本身就超了 limit，
     这时正文已经被截到 0，调用方该改用更宽松的上限另发一条文字消息。
     """
@@ -469,25 +516,26 @@ def build_batch_html(entries: list[tuple], limit: int,
         names.append(tw.name.strip() or tw.screen_name)
         labels.append(label)
         tags.append(id_tag(tw))
-        texts.append(tw.text.strip())
+        texts.append(tw.text.strip() if show.text else "")
 
     # 纯文本形态，只用来算长度。不显示昵称时只剩序号；
     # 连序号也没有（纯文字推文）就没有前缀，引用块里只有正文
-    if show_name:
+    if show.name:
         heads = [f"{n} {l} :" if l else f"{n} :" for n, l in zip(names, labels)]
-    else:
+    elif show.text:
         heads = [f"{l} :" if l else "" for l in labels]
+    else:
+        heads = [""] * len(labels)
     shown = [bool(h) or bool(t) for h, t in zip(heads, texts)]
     links = [LINK_TEXT + (f" {l}" if l else "") + (f" · {t}" if t else "")
-             for l, t in zip(labels, tags)]
+             for l, t in zip(labels, tags)] if show.source else []
 
     note = SKIP_NOTE.format(n=skipped) if skipped else ""
-    sign_plain = f"\n\nvia {SIGN_TEXT}" if SIGN_TEXT else ""
 
     n_lines = sum(shown) + len(links) + (1 if note else 0)
     fixed = (sum(utf16_len(h) for h in heads)
              + sum(utf16_len(x) for x in links)
-             + utf16_len(note) + utf16_len(sign_plain)
+             + utf16_len(note) + _sign_len(show, n_lines > 0)
              + max(n_lines - 1, 0)                      # 行间换行
              + sum(1 for h, t in zip(heads, texts) if h and t))  # 前缀与正文之间的空格
     caps = _fair_caps([utf16_len(t) for t in texts], limit - fixed)
@@ -495,7 +543,7 @@ def build_batch_html(entries: list[tuple], limit: int,
     esc = lambda x: html.escape(x, quote=False)         # noqa: E731
     parts = []
     for name, label, text, cap, head in zip(names, labels, texts, caps, heads):
-        if show_name:
+        if show.name:
             quote = f"<b>{esc(name)}</b>" + (f" {label}" if label else "") + " :"
         else:
             quote = head
@@ -506,21 +554,17 @@ def build_batch_html(entries: list[tuple], limit: int,
         if quote:
             parts.append(f"<blockquote>{quote}</blockquote>")
 
-    for (tw, _), label, tag in zip(entries, labels, tags):
-        line = f'<a href="{html.escape(tw.url, quote=True)}">{LINK_TEXT}</a>'
-        if label:
-            line += f" {label}"
-        if tag:
-            line += f" · {esc(tag)}"
-        parts.append(line)
+    if show.source:
+        for (tw, _), label, tag in zip(entries, labels, tags):
+            line = f'<a href="{html.escape(tw.url, quote=True)}">{LINK_TEXT}</a>'
+            if label:
+                line += f" {label}"
+            if tag:
+                line += f" · {esc(tag)}"
+            parts.append(line)
     if note:
         parts.append(esc(note))
-    if SIGN_TEXT:
-        sign = esc(SIGN_TEXT)
-        if SIGN_URL:
-            sign = f'<a href="{html.escape(SIGN_URL, quote=True)}">{sign}</a>'
-        parts += ["", f"via {sign}"]
-    return "\n".join(parts), fixed <= limit
+    return _with_sign(parts, show), fixed <= limit
 
 
 def split_batch(pairs: list[tuple]) -> tuple[list[tuple], list[tuple]]:
@@ -540,7 +584,7 @@ def split_batch(pairs: list[tuple]) -> tuple[list[tuple], list[tuple]]:
 
 
 def plan_batch(tws: list, skipped: int = 0,
-               show_name: bool = True) -> tuple[dict, list]:
+               show: Show = SHOW_ALL) -> tuple[dict, list]:
     """规划一条合并消息，返回 (落库用的描述, 按顺序排好的媒体列表)。
 
     合并必然走 media 逻辑：一条消息只能有一个链接预览，装不下多条推文的媒体。
@@ -554,13 +598,15 @@ def plan_batch(tws: list, skipped: int = 0,
     base = {"kind": "tweet", "batch": True,
             "url": tws[0].url, "preview_url": tws[0].preview_url}
     if not media:
-        body, _ = build_batch_html(entries, TEXT_LIMIT, skipped, show_name)
+        body, _ = build_batch_html(entries, TEXT_LIMIT, skipped, show)
+        if not body:        # 开关全关也不能发空消息
+            body, _ = build_batch_html(entries, TEXT_LIMIT, skipped, LINK_ONLY)
         return {**base, "mode": "text", "html": body, "caption": False}, []
 
-    cap, fits = build_batch_html(entries, CAPTION_LIMIT, skipped, show_name)
+    cap, fits = build_batch_html(entries, CAPTION_LIMIT, skipped, show)
     if fits:
         return {**base, "mode": "media", "html": cap, "caption": True}, media
-    body, _ = build_batch_html(entries, TEXT_LIMIT, skipped, show_name)
+    body, _ = build_batch_html(entries, TEXT_LIMIT, skipped, show)
     return {**base, "mode": "media_long", "html": body, "caption": False}, media
 
 

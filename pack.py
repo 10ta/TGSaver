@@ -290,7 +290,7 @@ class Packed:
 
 async def build(bot: Any, relay: int, items: list[Item], *,
                 keep_spoiler: bool = False,
-                show_source: bool = False) -> Packed:
+                show: "tweet.Show" = assemble.NO_SOURCE) -> Packed:
     """在中转频道里按块发好。"""
     units, owner, unit_text = units_of(items)
     entries = list(zip(items, owner))
@@ -305,10 +305,10 @@ async def build(bot: Any, relay: int, items: list[Item], *,
             continue
 
         sources = assemble.caption_for(block, units, unit_text)
-        cap, fits = assemble.build_caption(sources, tweet.CAPTION_LIMIT, show_source)
+        cap, fits = assemble.build_caption(sources, tweet.CAPTION_LIMIT, show)
         long_html = None
         if not fits:
-            long_html, _ = assemble.build_caption(sources, tweet.TEXT_LIMIT, show_source)
+            long_html, _ = assemble.build_caption(sources, tweet.TEXT_LIMIT, show)
             cap = None
         media = [_album_item(it, cap if i == 0 else None, keep_spoiler)
                  for i, it in enumerate(its)]

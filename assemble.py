@@ -61,42 +61,47 @@ def _label(start: int, count: int) -> str:
     return str(start) if count == 1 else f"{start}-{start + count - 1}"
 
 
+# /pack 和多条 TG 链接组装的默认：不写来源名和 #用户名（/setting 里 TG 来源名默认关）
+NO_SOURCE = tweet.Show(name=False, source=False)
+
+
 def build_caption(sources: list[tuple], limit: int,
-                  show_source: bool = True) -> tuple[str, bool]:
+                  show: "tweet.Show" = tweet.SHOW_ALL) -> tuple[str, bool]:
     """汇总说明文字。返回 (html, 是否装得下)。
 
     sources: [(name, tag, first_pos, last_pos, [(label, text), ...])]，按出现顺序。
     装不下指固定部分本身就超了 limit，调用方该改用更宽松的上限另发一条。
 
-    show_source=False（/setting 里 TG 来源名关着，默认）时不写来源名和
-    #用户名，引用块里只有「序号 : 文字」；没有文字的来源整块省掉。
-    名字是空串（比如你自己发的、不是转发来的）也一样不写。
+    show 是 /setting 的说明开关，在 TG 组装里对应：
+      name    来源名（引用块第一行）     source  「1-4 · #用户名」那一行
+      text    各条的文字                 via     末尾署名
+    TG 来源名关着（默认）时调用方会把 name、source 都关掉，见 prefs.Prefs.tg_show。
+    引用块里一行都没有的来源整块省掉；名字是空串（比如你自己发的、
+    不是转发来的）也不写。
     """
     u16 = tweet.utf16_len
     texts, fixed, n_lines = [], 0, 0
     for name, tag, a, b, items in sources:
-        head = show_source and bool(name)
-        if head:
+        if show.name and name:
             fixed += u16(f"{name} :")
             n_lines += 1
         for label, text in items:
-            if text:
+            if show.text and text:
                 fixed += u16(f"{label} : ")
                 texts.append(text)
                 n_lines += 1
-        if show_source and tag:
+        if show.source and tag:
             fixed += u16(f"{_label(a, b - a + 1)} · {tag}")
             n_lines += 1
-    sign_plain = f"\n\nvia {tweet.SIGN_TEXT}" if tweet.SIGN_TEXT else ""
-    fixed += u16(sign_plain) + max(n_lines - 1, 0)
+    fixed += tweet._sign_len(show, n_lines > 0) + max(n_lines - 1, 0)
     caps = tweet._fair_caps([u16(t) for t in texts], limit - fixed)
 
     esc = lambda x: html.escape(x, quote=False)     # noqa: E731
     parts, k = [], 0
     for name, tag, a, b, items in sources:
-        lines = [f"<b>{esc(name)}</b> :"] if show_source and name else []
+        lines = [f"<b>{esc(name)}</b> :"] if show.name and name else []
         for label, text in items:
-            if not text:
+            if not (show.text and text):
                 continue
             cap = caps[k]
             k += 1
@@ -109,16 +114,11 @@ def build_caption(sources: list[tuple], limit: int,
             lines.append(f"{label} : {esc(body)}")
         if lines:
             parts.append("<blockquote>" + "\n".join(lines) + "</blockquote>")
-    if show_source:
+    if show.source:
         for name, tag, a, b, items in sources:
             if tag:
                 parts.append(f"{_label(a, b - a + 1)} · {esc(tag)}")
-    if tweet.SIGN_TEXT:
-        sign = esc(tweet.SIGN_TEXT)
-        if tweet.SIGN_URL:
-            sign = f'<a href="{html.escape(tweet.SIGN_URL, quote=True)}">{sign}</a>'
-        parts += ["", f"via {sign}"] if parts else [f"via {sign}"]
-    return "\n".join(parts), fixed <= limit
+    return tweet._with_sign(parts, show), fixed <= limit
 
 
 def caption_for(block: list, units: list[Unit], unit_text: list[str]) -> list[tuple]:
@@ -173,7 +173,7 @@ def plan_blocks(msgs: list, msg_of=lambda x: x, cat=None) -> list[list]:
 
 
 async def compose(client: Any, peer: Any, units: list[Unit],
-                  show_source: bool = True) -> tuple[list[int], str]:
+                  show: "tweet.Show" = tweet.SHOW_ALL) -> tuple[list[int], str]:
     """把各单元在中转频道里的消息组装好，返回 (最终的消息 id, 说明)。"""
     from telethon.extensions import html as tl_html
 
@@ -205,13 +205,13 @@ async def compose(client: Any, peer: Any, units: list[Unit],
             continue
 
         sources = caption_for(b, units, unit_text)
-        cap_html, fits = build_caption(sources, tweet.CAPTION_LIMIT, show_source)
+        cap_html, fits = build_caption(sources, tweet.CAPTION_LIMIT, show)
         if fits:
             cap_text, cap_ents = tl_html.parse(cap_html)
             long_html = None
         else:
             cap_text, cap_ents = "", None
-            long_html, _ = build_caption(sources, tweet.TEXT_LIMIT, show_source)
+            long_html, _ = build_caption(sources, tweet.TEXT_LIMIT, show)
 
         multi = [InputSingleMedia(
             media=utils.get_input_media(m.media),
