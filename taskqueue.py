@@ -439,7 +439,7 @@ class Runner:
         if job.extra is None or job.extra.get("kind") != "tweet":
             job.extra = tweet.plan(tw, mode=job.prefs.tweet_mode,
                                    show=job.prefs.tweet_show(),
-                                   ui=job.prefs.ui())
+                                   ui=job.prefs.ui(), layout=job.prefs.card_layout)
 
         if lane == "fast" and job.extra["mode"] == "preview" \
                 and job.prefs.tweet_mode == "auto" and not job.extra.get("checked"):
@@ -681,7 +681,8 @@ class Runner:
 
             job.extra, media = tweet.plan_batch([t for _, t in take], skipped,
                                                 show=job.prefs.tweet_show(),
-                                                ui=job.prefs.ui())
+                                                ui=job.prefs.ui(),
+                                                layout=job.prefs.card_layout)
             if rest_done:
                 job.extra = {**job.extra, "rest_done": True}
             job.tweet = tweet.Tweet(
@@ -814,7 +815,7 @@ class Runner:
         if verdict == "missing":
             log.info("task=%s %s，改发原始媒体", job.task_id, why)
             job.extra = {**tweet.plan(tw, mode="media", show=job.prefs.tweet_show(),
-                                     ui=job.prefs.ui()),
+                                     ui=job.prefs.ui(), layout=job.prefs.card_layout),
                          "checked": True}
             await self._say(job, f"{why}，改为发送原始媒体…")
 

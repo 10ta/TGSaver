@@ -18,6 +18,7 @@ from aiogram.types import (
     InputMediaPhoto,
     InputMediaVideo,
     InputRichBlockAnimation,
+    InputRichBlockBlockQuotation,
     InputRichBlockButtons,
     InputRichBlockCollage,
     InputRichBlockDetails,
@@ -189,23 +190,30 @@ def merged_message(extra: dict, media: list) -> InputRichMessage:
     spec = extra["merged"]
     mb = [_media_block(m) for m in media]
     blocks: list = [InputRichBlockCollage(blocks=mb) if len(mb) > 1 else mb[0]]
-    for i, it in enumerate(spec["items"]):
-        if i:
-            blocks.append(InputRichBlockDivider())
+    quote = spec.get("layout") == "quote"
+    for it in spec["items"]:
+        item: list = []
         if it["head"]:
             parts: list = []
             for j, x in enumerate(it["head"]):
                 if j:
                     parts.append(" · ")
                 parts.append(x if x[:1] == "#" else RichTextBold(text=x))
-            blocks.append(InputRichBlockParagraph(text=parts))
-        blocks += _para_blocks(it["short"])
+            item.append(InputRichBlockParagraph(text=parts))
+        item += _para_blocks(it["short"])
         if it["more"]:
-            blocks.append(InputRichBlockDetails(
+            item.append(InputRichBlockDetails(
                 summary=f"展开全文（还有 {len(it['more'])} 字）",
                 blocks=_para_blocks(it["more"])))
+        # 版式见 tweet.card_html：紧凑直接排，引用每条包一个引用块；条目之间不画线
+        if quote:
+            blocks.append(InputRichBlockBlockQuotation(blocks=item))
+        else:
+            blocks += item
     if spec.get("note"):
         blocks.append(InputRichBlockParagraph(text=spec["note"]))
+    if len(blocks) > 1 and spec.get("buttons"):
+        blocks.append(InputRichBlockDivider())      # 文字和按钮之间一条线
     for row in spec.get("buttons") or []:
         blocks.append(InputRichBlockButtons(buttons=[
             RichMessageButton(text=b["text"], url=b["url"], style=b.get("style"))

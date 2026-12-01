@@ -122,7 +122,9 @@ def test_batch_card_labels_and_skip():
     extra, media = tweet.plan_batch([a, b], skipped=1, ui="rich")
     c = extra["card"]
     assert len(media) == 4 and extra["ui"] == "card"
-    assert "<p><b>1</b> · <b>A</b> · #a</p><p>甲</p><hr/><p><b>2-4</b> · <b>B</b> · #b</p>" in c
+    assert "<p><b>1</b> · <b>A</b> · #a</p><p>甲</p><p><b>2-4</b> · <b>B</b> · #b</p>" in c
+    assert c.count("<hr/>") == 1 and "未能取到</p><hr/><tg-button-row>" in c, \
+        "条目之间不画线，文字和按钮之间一条"
     assert ">原帖 1</tg-button>" in c and ">原帖 2-4</tg-button>" in c
     assert "其中 1 条未能取到" in c
 
@@ -460,7 +462,8 @@ def test_merged_message_blocks(monkeypatch):
     assert b[1].text == [RichTextBold(text="花无尘"), " · ", "#HuaWu"]
     assert b[2].text == "第一行"
     assert isinstance(b[4], InputRichBlockDetails) and "展开全文" in b[4].summary
-    assert isinstance(b[5], InputRichBlockButtons) and b[5].buttons[0].style == "primary"
+    assert isinstance(b[5], InputRichBlockDivider)
+    assert isinstance(b[6], InputRichBlockButtons) and b[6].buttons[0].style == "primary"
     assert isinstance(b[-1], InputRichBlockFooter) and b[-1].text == "via @欧派TV"
 
 
@@ -469,7 +472,9 @@ def test_merged_single_media_no_collage_and_dividers():
     extra, media = tweet.plan_batch([a, c], ui="merged")
     b = sender.merged_message(extra, media).blocks
     assert isinstance(b[0], InputRichBlockCollage) and len(b[0].blocks) == 2
-    assert sum(isinstance(x, InputRichBlockDivider) for x in b) == 1
+    divs = [i for i, x in enumerate(b) if isinstance(x, InputRichBlockDivider)]
+    first_btn = next(i for i, x in enumerate(b) if isinstance(x, InputRichBlockButtons))
+    assert divs == [first_btn - 1], "只有文字和按钮之间一条"
     one = sender.merged_message(extra, media[:1]).blocks
     assert isinstance(one[0], InputRichBlockPhoto)
 
@@ -517,3 +522,43 @@ def test_ui_style_cycle_and_migration():
     assert prefs._decode('{"ui_style": "bogus"}').ui_style == "rich"
     kb = prefs.keyboard(prefs.Prefs(ui_style="merged"), None)
     assert kb.inline_keyboard[4][0].text == "说明样式：合一"
+
+
+# ================================================================ 卡片版式：紧凑 / 引用
+
+def test_card_quote_layout_html():
+    a, b = _tw("甲", 1, "A", "a", "1"), _tw("乙", 1, "B", "b", "2")
+    extra, _ = tweet.plan_batch([a, b], ui="rich", layout="quote")
+    c = extra["card"]
+    assert c.startswith("<blockquote><p><b>1</b> · <b>A</b> · #a</p><p>甲</p></blockquote>"
+                        "<blockquote><p><b>2</b>")
+    assert c.count("<hr/>") == 1
+
+
+def test_card_no_divider_without_buttons():
+    c = tweet.plan(_tw(n=2), mode="media", ui="rich",
+                   show=tweet.Show(source=False, via=False))["card"]
+    assert c and "<hr/>" not in c
+
+
+def test_merged_quote_layout_blocks():
+    from aiogram.types import InputRichBlockBlockQuotation
+    a, b = _tw("甲", 1, "A", "a", "1"), _tw("乙" * 400, 1, "B", "b", "2")
+    extra, media = tweet.plan_batch([a, b], ui="merged", layout="quote")
+    assert extra["merged"]["layout"] == "quote"
+    blocks = sender.merged_message(extra, media).blocks
+    quotes = [x for x in blocks if isinstance(x, InputRichBlockBlockQuotation)]
+    assert len(quotes) == 2
+    assert isinstance(quotes[1].blocks[-1], InputRichBlockDetails), "长文折叠在引用块里面"
+    assert not any(isinstance(x, InputRichBlockDivider) for q in quotes for x in q.blocks)
+
+
+def test_card_layout_setting():
+    p = prefs.Prefs()
+    assert p.card_layout == "compact"
+    assert prefs.toggle(p, "card_layout") == {"card_layout": "quote"}
+    assert prefs.toggle(prefs.Prefs(card_layout="quote"), "card_layout") == {"card_layout": "compact"}
+    assert prefs._decode('{"card_layout": "quote"}').card_layout == "quote"
+    assert prefs._decode('{"card_layout": "x"}').card_layout == "compact"
+    kb = prefs.keyboard(prefs.Prefs(card_layout="quote"), None)
+    assert kb.inline_keyboard[4][1].text == "卡片版式：引用"

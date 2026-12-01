@@ -16,6 +16,8 @@
                               相册后面跟一条富文本卡片；合一：相册连同文字和按钮
                               整条做成一条富文本消息（媒体是拼图块）；经典：老样子。
                               旧的 rich_ui 开关自动迁移。
+    card_layout   卡片版式    卡片和合一里文字的排法：compact 紧凑（默认，条目间只留
+                              间距）/ quote 引用（每条一个引用块）
                               fw：bot 是去向频道的发帖管理员时由 bot 发同样的一份，
                               否则 user 账号转发经典（隐藏来源会丢按钮、卡片藏不住来源）
     tweet_mode    推文形态    auto / preview / media 轮换
@@ -39,6 +41,7 @@ log = logging.getLogger("prefs")
 
 TWEET_MODES = ("auto", "preview", "media")
 UI_STYLES = ("rich", "merged", "classic")
+CARD_LAYOUTS = tweet.CARD_LAYOUTS
 
 
 @dataclass(frozen=True)
@@ -51,6 +54,7 @@ class Prefs:
     tg_source: bool = False
     pack_delete: bool = False
     ui_style: str = "rich"
+    card_layout: str = "compact"
     tweet_mode: str = "auto"
 
     def ui(self) -> str:
@@ -109,6 +113,9 @@ def _decode(raw) -> Prefs:
         elif k == "ui_style":
             if v in UI_STYLES:
                 clean[k] = v
+        elif k == "card_layout":
+            if v in CARD_LAYOUTS:
+                clean[k] = v
         elif isinstance(v, bool):
             clean[k] = v
     return replace(base, **clean)
@@ -132,6 +139,7 @@ async def update(user_id: int, **changes) -> Prefs:
 
 _MODE_TEXT = {"auto": "自动", "preview": "预览", "media": "原始媒体"}
 _UI_TEXT = {"rich": "按钮卡片", "merged": "合一", "classic": "经典"}
+_LAYOUT_TEXT = {"compact": "紧凑", "quote": "引用"}
 
 SETTING_TEXT = (
     "<b>⚙️ 设置</b>　点按钮切换，立即生效\n\n"
@@ -144,6 +152,7 @@ SETTING_TEXT = (
     "<b>说明样式</b>　按钮卡片：原帖和 via 做成按钮，相册后面跟一张文字卡片；"
     "合一：相册、文字、按钮整条做成一条富文本（旧客户端整条看不到）；"
     "经典：全部写在说明里。fw 去向要新样式需把 bot 设为该频道的发帖管理员\n"
+    "<b>卡片版式</b>　卡片和合一里文字的排法：紧凑（条目间只留间距）或引用（每条一个引用块）\n"
     "<b>推文形态</b>　自动：预览有媒体就发预览，没有就发原始媒体"
 )
 
@@ -165,7 +174,8 @@ def keyboard(p: Prefs, last_forward: str | None) -> InlineKeyboardMarkup:
         [on("文案", "cap_text"), on("来源", "cap_source")],
         [on("昵称", "cap_name"), on("via", "cap_via")],
         [on("TG 来源名", "tg_source"), on("组装后删除", "pack_delete")],
-        [b(f"说明样式：{_UI_TEXT[p.ui_style]}", "ui_style")],
+        [b(f"说明样式：{_UI_TEXT[p.ui_style]}", "ui_style"),
+         b(f"卡片版式：{_LAYOUT_TEXT[p.card_layout]}", "card_layout")],
         [b(f"推文形态：{_MODE_TEXT[p.tweet_mode]}", "tweet_mode")],
     ]
     if last_forward:
@@ -178,6 +188,9 @@ def toggle(p: Prefs, key: str) -> dict:
     if key == "tweet_mode":
         i = TWEET_MODES.index(p.tweet_mode)
         return {"tweet_mode": TWEET_MODES[(i + 1) % len(TWEET_MODES)]}
+    if key == "card_layout":
+        i = CARD_LAYOUTS.index(p.card_layout)
+        return {"card_layout": CARD_LAYOUTS[(i + 1) % len(CARD_LAYOUTS)]}
     if key in ("ui_style", "rich_ui"):      # rich_ui：聊天里旧面板上的按钮
         i = UI_STYLES.index(p.ui_style)
         return {"ui_style": UI_STYLES[(i + 1) % len(UI_STYLES)]}

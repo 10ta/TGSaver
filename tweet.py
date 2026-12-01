@@ -424,17 +424,18 @@ def _text_html(tw: Tweet, show: Show) -> str:
 
 
 def plan(tw: Tweet, mode: str | None = None, show: Show = SHOW_ALL,
-         ui: str = "classic") -> dict:
+         ui: str = "classic", layout: str = "compact") -> dict:
     """决定呈现形态，返回可以直接落库的描述。见 _plan_classic。
 
     ui="rich"（/setting 的说明样式选「按钮卡片」）时在经典描述上叠加
-    按钮或卡片，"merged"（合一）时相册改成整条富文本（见 rich_overlay）。经典的 html 原样保留：fw 转发和卡片
+    按钮或卡片，"merged"（合一）时相册改成整条富文本（见 rich_overlay）。
+    layout 是卡片 / 合一里文字的版式：compact（紧凑）或 quote（每条一个引用块）。经典的 html 原样保留：fw 转发和卡片
     发失败时的回退都用它。
     """
     extra = _plan_classic(tw, mode, show)
     if ui in ("rich", "merged"):
-        extra.update(rich_overlay([(tw, "")], extra, show,
-                                  album=len(tw.media) > 1, merged=ui == "merged"))
+        extra.update(rich_overlay([(tw, "")], extra, show, album=len(tw.media) > 1,
+                                  merged=ui == "merged", layout=layout))
     return extra
 
 
@@ -612,12 +613,12 @@ def split_batch(pairs: list[tuple]) -> tuple[list[tuple], list[tuple]]:
 
 
 def plan_batch(tws: list, skipped: int = 0, show: Show = SHOW_ALL,
-               ui: str = "classic") -> tuple[dict, list]:
+               ui: str = "classic", layout: str = "compact") -> tuple[dict, list]:
     """多条推文合并，ui 同 plan。合并的结果在卡片样式下一律用卡片。"""
     extra, media, entries = _plan_batch_classic(tws, skipped, show)
     if ui in ("rich", "merged"):
-        extra.update(rich_overlay(entries, extra, show, album=True,
-                                  skipped=skipped, merged=ui == "merged"))
+        extra.update(rich_overlay(entries, extra, show, album=True, skipped=skipped,
+                                  merged=ui == "merged", layout=layout))
     return extra, media
 
 
@@ -730,8 +731,16 @@ def card_items(entries: list[tuple], show: Show) -> list[dict]:
     return items
 
 
-def card_html(entries: list[tuple], show: Show, skipped: int = 0) -> str:
-    """卡片（D）的富文本 HTML。什么都不显示时返回空串，调用方不发卡片。"""
+CARD_LAYOUTS = ("compact", "quote")
+
+
+def card_html(entries: list[tuple], show: Show, skipped: int = 0,
+              layout: str = "compact") -> str:
+    """卡片（D）的富文本 HTML。什么都不显示时返回空串，调用方不发卡片。
+
+    版式：compact 条目之间只靠段落间距分开；quote 每条一个引用块。
+    两种都在文字和按钮之间放一条分隔线，条目之间不画线。
+    """
     esc = lambda x: html.escape(x, quote=False)     # noqa: E731
     blocks = []
     for it in card_items(entries, show):
@@ -742,11 +751,14 @@ def card_html(entries: list[tuple], show: Show, skipped: int = 0) -> str:
         if it["more"]:
             part += (f"<details><summary>展开全文（还有 {len(it['more'])} 字）</summary>"
                      f"{_paras(it['more'])}</details>")
-        blocks.append(part)
-    body = "<hr/>".join(blocks)
+        blocks.append(f"<blockquote>{part}</blockquote>" if layout == "quote" else part)
+    body = "".join(blocks)
     if skipped:
         body += f"<p>{esc(SKIP_NOTE.format(n=skipped))}</p>"
-    for row in link_rows(entries, show, card=True):
+    rows = link_rows(entries, show, card=True)
+    if body and rows:
+        body += "<hr/>"
+    for row in rows:
         body += "<tg-button-row>" + "".join(
             '<tg-button type="url"'
             + (f' style="{b["style"]}"' if b["style"] else "")
@@ -757,16 +769,18 @@ def card_html(entries: list[tuple], show: Show, skipped: int = 0) -> str:
     return body
 
 
-def merged_spec(entries: list[tuple], show: Show, skipped: int = 0) -> dict:
+def merged_spec(entries: list[tuple], show: Show, skipped: int = 0,
+                layout: str = "compact") -> dict:
     """合一样式要的文字部分（媒体在发送时按推文的媒体现做）。可 JSON 化。"""
-    return {"items": card_items(entries, show),
+    return {"layout": layout, "items": card_items(entries, show),
             "note": SKIP_NOTE.format(n=skipped) if skipped else "",
             "buttons": link_rows(entries, show, card=True),
             "footer": f"via {SIGN_TEXT}" if show.via and SIGN_TEXT and not SIGN_URL else ""}
 
 
 def rich_overlay(entries: list[tuple], extra: dict, show: Show, *,
-                 album: bool, skipped: int = 0, merged: bool = False) -> dict:
+                 album: bool, skipped: int = 0, merged: bool = False,
+                 layout: str = "compact") -> dict:
     """在经典描述上叠加的字段。
 
     ui="card"   card 是富文本 HTML（空串 = 不发卡片），fallback_html 是卡片
@@ -785,11 +799,11 @@ def rich_overlay(entries: list[tuple], extra: dict, show: Show, *,
             fb = fb or build_batch_html(entries, TEXT_LIMIT, skipped, LINK_ONLY)[0]
         else:
             fb = _text_html(entries[0][0], show)
-        out = {"ui": "card", "card": card_html(entries, show, skipped),
+        out = {"ui": "card", "card": card_html(entries, show, skipped, layout),
                "fallback_html": fb}
         if merged and mode != "text":
             # 合一：整条一条富文本；发不出去时照「卡片」发（相册 + 卡片）
-            out.update(ui="merged", merged=merged_spec(entries, show, skipped))
+            out.update(ui="merged", merged=merged_spec(entries, show, skipped, layout))
         return out
 
     tw = entries[0][0]

@@ -150,7 +150,7 @@ async def test_tweet_batch_rest_submitted_once_across_restart(runner, monkeypatc
     monkeypatch.setattr(tweet, "fetch", fetch)
     monkeypatch.setattr(tweet, "split_batch", lambda pairs: (pairs[:1], pairs[1:]))
     monkeypatch.setattr(tweet, "plan_batch",
-                        lambda tws, skipped, show=None, ui=None: ({"kind": "tweet"}, []))
+                        lambda tws, skipped, show=None, ui=None, layout=None: ({"kind": "tweet"}, []))
     monkeypatch.setattr(tweet, "Tweet", lambda **k: object())
     monkeypatch.setattr(taskqueue.db, "update_task", update_task)
     monkeypatch.setattr(runner, "submit", submit, raising=False)

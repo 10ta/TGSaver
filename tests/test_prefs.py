@@ -117,7 +117,7 @@ def test_keyboard_labels():
     kb = prefs.keyboard(prefs.Prefs(), None)
     texts = [[b.text for b in r] for r in kb.inline_keyboard]
     assert texts == [["剧透：去掉"], ["✅ 文案", "✅ 来源"], ["✅ 昵称", "✅ via"],
-                     ["⬜ TG 来源名", "⬜ 组装后删除"], ["说明样式：按钮卡片"],
+                     ["⬜ TG 来源名", "⬜ 组装后删除"], ["说明样式：按钮卡片", "卡片版式：紧凑"],
                      ["推文形态：自动"]]
     styles = [[b.style for b in r] for r in kb.inline_keyboard]
     assert styles[1] == ["success", "success"] and styles[3] == [None, None]
@@ -230,8 +230,8 @@ async def test_runner_uses_prefs_for_tweet(monkeypatch):
     import taskqueue
     seen = {}
 
-    def fake_plan(tw, mode=None, show=tweet.SHOW_ALL, ui="classic"):
-        seen.update(mode=mode, show=show, ui=ui)
+    def fake_plan(tw, mode=None, show=tweet.SHOW_ALL, ui="classic", layout="compact"):
+        seen.update(mode=mode, show=show, ui=ui, layout=layout)
         return {"kind": "tweet", "mode": "text", "html": "x", "caption": False,
                 "url": tw.url, "preview_url": tw.preview_url}
 
@@ -248,7 +248,7 @@ async def test_runner_uses_prefs_for_tweet(monkeypatch):
     job = taskqueue.Job(1, 42, "https://x.com/a/status/1", 9, 5)
     job.prefs = prefs.Prefs(cap_name=False, tweet_mode="media")
     await r._run_tweet(job, "fast")
-    assert seen == {"mode": "media", "show": NO_NAME, "ui": "rich"}
+    assert seen == {"mode": "media", "show": NO_NAME, "ui": "rich", "layout": "compact"}
 
 
 # ================================================================ TG 来源名开关
