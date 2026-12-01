@@ -164,6 +164,13 @@ journalctl -u tgsaver -f
 | `DISK_CONCURRENCY` | 1 | 同时走落盘路径的任务数 |
 | `PROGRESS_INTERVAL` | 5 | 进度条刷新秒数，太小会触发限流 |
 | `STALL_TIMEOUT` | 300 | 超过这么多秒没有任何进展就判定卡死，中断并换连接重试；`0` = 不看管 |
+| `AIOGRAM_EAGER` | 0 | `1` = aiogram 模型启动时全部构建（原行为，多占约 90 MB）。默认按需构建 |
+
+**内存。** 空载常驻约 110 MB，主要是依赖库本身：Telethon 约 30 MB、aiogram 约 30 MB、
+aiohttp 和解释器约 40 MB，bot 自己的代码不到 3 MB。aiogram 原本在导入时把 600 多个
+pydantic 模型全部建好，光这一步就约 120 MB；`lowmem.py` 把它改成第一次用到时才建，
+bot 只用得到其中一小部分。升级 aiogram / pydantic 后跑一下 `tests/test_lowmem.py`，
+它会把所有模型强制按需建一遍，确认还行。
 
 ---
 
@@ -654,6 +661,7 @@ t.me/对话名 1-5    抓私聊内容（没有消息链接的用这个）
 
 ```
 bot.py            入口：bot client + 调度器 + session 池
+lowmem.py         aiogram 模型按需构建（省约 90 MB 常驻内存），要在导入 aiogram 之前装上
 config.py         配置加载
 crypto.py         session 加解密
 db.py             SQLite schema（users / tasks）
@@ -757,11 +765,13 @@ pip install pytest pytest-asyncio
 pytest -q
 ```
 
-678 项，覆盖：
+744 项，覆盖：
 
 - **链接解析**的全部形态，含论坛话题三段式（中间那个数字是话题 id 不是消息 id，
   这是最容易写错的地方）、`?single`、`tg://` 协议、各类非法输入
 - **有界管道**的字节完整性、分块精确性、内存上界、下载错误传播、进度单调性
+- **aiogram 按需构建**：干净进程里所有模型都能按需建出、装上后收发照常、确实省内存、
+  装晚了不出事、bot.py 先装再导入 aiogram
 - **回归用例**：改中转频道后是否生效、投递错误是否被正确判死、
   已搬运的任务重试时是否跳过传输、老数据库能否平滑升级
 - **相册整组**：逐项属性是否保留、caption 是否逐项对应、剧透是否被剥离、

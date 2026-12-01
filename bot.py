@@ -15,6 +15,11 @@ import re
 import signal
 import sys
 
+import lowmem
+
+# 必须在任何 aiogram 导入之前：模型改成按需构建，常驻内存少约 80 MB，见 lowmem.py
+_LAZY_MODELS = lowmem.install()
+
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
@@ -793,6 +798,9 @@ async def _allowed(m: Message) -> bool:
 
 async def main() -> None:
     global RUNNER
+
+    log.info("aiogram 模型%s", "按需构建" if _LAZY_MODELS
+             else "全部预先构建（AIOGRAM_EAGER=1 或 lowmem 未生效）")
 
     await db.init()
     n = streamer.clear_tmp_dir()
