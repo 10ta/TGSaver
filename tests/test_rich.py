@@ -406,3 +406,114 @@ async def test_bot_fw_other_error_reported(monkeypatch):
     assert await r._bot_forward_tweet(_job(tweet.plan(t, mode="media", ui="rich"), t),
                                       relayed=False)
     assert r.said == ["⚠️ 转发失败：CHAT_WRITE_FORBIDDEN"]
+
+
+# ================================================================ 合一：整条一条富文本
+
+import prefs  # noqa: E402
+from aiogram.types import (InputRichBlockAnimation, InputRichBlockButtons,  # noqa: E402
+                           InputRichBlockCollage, InputRichBlockDetails,
+                           InputRichBlockDivider, InputRichBlockFooter, InputRichBlockPhoto,
+                           InputRichBlockVideo, RichTextBold)
+
+
+def _mix(text="正文"):
+    return Tweet("1", "花无尘", "HuaWu", text,
+                 [WebMedia("photo", "https://p/1"), WebMedia("video", "https://v/2", 640, 360, 12),
+                  WebMedia("gif", "https://g/3")])
+
+
+def test_merged_plan_keeps_card_and_fallback():
+    p = tweet.plan(_mix(), mode="media", ui="merged")
+    assert p["ui"] == "merged" and p["card"] and "原帖链接" in p["fallback_html"]
+    assert p["merged"]["items"] == [{"head": ["花无尘", "#HuaWu"], "short": "正文",
+                                     "more": "", "label": False}]
+    assert p["merged"]["buttons"][-1][0]["style"] == "link"
+    assert json_roundtrip(p) == p, "要能落库"
+
+
+def json_roundtrip(x):
+    import json
+    return json.loads(json.dumps(x))
+
+
+def test_merged_only_where_card_would_be():
+    assert tweet.plan(_tw(n=1), mode="media", ui="merged")["ui"] == "buttons"
+    assert tweet.plan(_mix(), mode="preview", ui="merged")["ui"] == "buttons"
+    extra, _ = tweet.plan_batch([_tw("甲", 0, "A", "a", "1"), _tw("乙", 0, "B", "b", "2")],
+                                ui="merged")
+    assert extra["ui"] == "card", "没有媒体就没什么可合的"
+    extra, _ = tweet.plan_batch([_tw("甲", 1, "A", "a", "1"), _tw("乙", 2, "B", "b", "2")],
+                                skipped=1, ui="merged")
+    assert extra["ui"] == "merged" and extra["merged"]["note"].endswith("其中 1 条未能取到")
+
+
+def test_merged_message_blocks(monkeypatch):
+    monkeypatch.setattr(tweet, "SIGN_URL", "")
+    t = _mix("第一行\n" + "字" * 400)
+    m = sender.merged_message(tweet.plan(t, mode="media", ui="merged"), t.media)
+    b = m.blocks
+    assert isinstance(b[0], InputRichBlockCollage)
+    assert [type(x) for x in b[0].blocks] == [InputRichBlockPhoto, InputRichBlockVideo,
+                                              InputRichBlockAnimation]
+    assert b[0].blocks[1].video.media == "https://v/2" and b[0].blocks[1].video.width == 640
+    assert b[1].text == [RichTextBold(text="花无尘"), " · ", "#HuaWu"]
+    assert b[2].text == "第一行"
+    assert isinstance(b[4], InputRichBlockDetails) and "展开全文" in b[4].summary
+    assert isinstance(b[5], InputRichBlockButtons) and b[5].buttons[0].style == "primary"
+    assert isinstance(b[-1], InputRichBlockFooter) and b[-1].text == "via @欧派TV"
+
+
+def test_merged_single_media_no_collage_and_dividers():
+    a, c = _tw("甲", 1, "A", "a", "1"), _tw("乙", 1, "B", "b", "2")
+    extra, media = tweet.plan_batch([a, c], ui="merged")
+    b = sender.merged_message(extra, media).blocks
+    assert isinstance(b[0], InputRichBlockCollage) and len(b[0].blocks) == 2
+    assert sum(isinstance(x, InputRichBlockDivider) for x in b) == 1
+    one = sender.merged_message(extra, media[:1]).blocks
+    assert isinstance(one[0], InputRichBlockPhoto)
+
+
+@pytest.mark.asyncio
+async def test_direct_merged_is_one_message():
+    bot = Bot()
+    t = _mix()
+    n = await sender.send_tweet_direct(bot, t, tweet.plan(t, mode="media", ui="merged"), 9, 5)
+    assert bot.names() == ["rich"] and n == 1
+    assert isinstance(bot.calls[0][1][1].blocks[0], InputRichBlockCollage)
+
+
+@pytest.mark.asyncio
+async def test_direct_merged_failure_falls_back_to_album_and_card():
+    class Half(Bot):
+        async def send_rich_message(self, *a, **kw):
+            if a[1].blocks:
+                raise RuntimeError("RICH_MEDIA_INVALID")
+            return await super().send_rich_message(*a, **kw)
+    bot = Half()
+    t = _tw(n=2)
+    n = await sender.send_tweet_direct(bot, t, tweet.plan(t, mode="media", ui="merged"), 9, 5)
+    assert bot.names() == ["group", "rich"] and n == 3
+    assert bot.calls[1][1][1].html, "退回的是 HTML 卡片"
+
+
+@pytest.mark.asyncio
+async def test_relay_merged_becomes_album_and_card():
+    bot = Bot()
+    extra = tweet.plan(_tw(n=2), mode="media", ui="merged")
+    await sender.deliver_tweet(bot, -100, [7, 8], extra, 9, 5)
+    assert bot.names() == ["copies", "rich"] and bot.calls[1][1][1].html
+
+
+def test_ui_style_cycle_and_migration():
+    p = prefs.Prefs()
+    assert p.ui() == "rich"
+    assert prefs.toggle(p, "ui_style") == {"ui_style": "merged"}
+    assert prefs.toggle(prefs.Prefs(ui_style="merged"), "ui_style") == {"ui_style": "classic"}
+    assert prefs.toggle(prefs.Prefs(ui_style="classic"), "ui_style") == {"ui_style": "rich"}
+    assert prefs.toggle(p, "rich_ui") == {"ui_style": "merged"}, "旧面板上的按钮照样能用"
+    assert prefs._decode('{"rich_ui": false}').ui_style == "classic"
+    assert prefs._decode('{"rich_ui": true}').ui_style == "rich"
+    assert prefs._decode('{"ui_style": "bogus"}').ui_style == "rich"
+    kb = prefs.keyboard(prefs.Prefs(ui_style="merged"), None)
+    assert kb.inline_keyboard[4][0].text == "说明样式：合一"

@@ -14,11 +14,23 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputMediaAnimation,
     InputMediaPhoto,
     InputMediaVideo,
+    InputRichBlockAnimation,
+    InputRichBlockButtons,
+    InputRichBlockCollage,
+    InputRichBlockDetails,
+    InputRichBlockDivider,
+    InputRichBlockFooter,
+    InputRichBlockParagraph,
+    InputRichBlockPhoto,
+    InputRichBlockVideo,
     InputRichMessage,
     LinkPreviewOptions,
     ReplyParameters,
+    RichMessageButton,
+    RichTextBold,
 )
 
 log = logging.getLogger("send")
@@ -150,6 +162,59 @@ async def send_card(bot: Bot, to_chat: int, extra: dict, reply_to=None) -> int:
         return 0
 
 
+CARD_UIS = ("card", "merged")      # 相册不带说明、文字走卡片的两种样式
+
+
+def _media_block(m):
+    """推文媒体 → 富文本媒体块。和相册一样把 URL 交给 Telegram 自己拉。"""
+    if m.kind == "photo":
+        return InputRichBlockPhoto(photo=InputMediaPhoto(media=m.url))
+    dims = {"width": m.width or None, "height": m.height or None,
+            "duration": int(m.duration) or None}
+    if m.kind == "gif":
+        return InputRichBlockAnimation(animation=InputMediaAnimation(media=m.url, **dims))
+    return InputRichBlockVideo(video=InputMediaVideo(media=m.url, supports_streaming=True,
+                                                     **dims))
+
+
+def _para_blocks(text: str) -> list:
+    return [InputRichBlockParagraph(text=x) for x in text.split("\n") if x.strip()]
+
+
+def merged_message(extra: dict, media: list) -> InputRichMessage:
+    """合一：媒体拼图在上，文字和按钮在下，整条一条富文本（blocks 写法）。
+
+    #ID 用普通文字：接口没写清 hashtag 字段要不要带 #，写错整条会被拒。
+    """
+    spec = extra["merged"]
+    mb = [_media_block(m) for m in media]
+    blocks: list = [InputRichBlockCollage(blocks=mb) if len(mb) > 1 else mb[0]]
+    for i, it in enumerate(spec["items"]):
+        if i:
+            blocks.append(InputRichBlockDivider())
+        if it["head"]:
+            parts: list = []
+            for j, x in enumerate(it["head"]):
+                if j:
+                    parts.append(" · ")
+                parts.append(x if x[:1] == "#" else RichTextBold(text=x))
+            blocks.append(InputRichBlockParagraph(text=parts))
+        blocks += _para_blocks(it["short"])
+        if it["more"]:
+            blocks.append(InputRichBlockDetails(
+                summary=f"展开全文（还有 {len(it['more'])} 字）",
+                blocks=_para_blocks(it["more"])))
+    if spec.get("note"):
+        blocks.append(InputRichBlockParagraph(text=spec["note"]))
+    for row in spec.get("buttons") or []:
+        blocks.append(InputRichBlockButtons(buttons=[
+            RichMessageButton(text=b["text"], url=b["url"], style=b.get("style"))
+            for b in row]))
+    if spec.get("footer"):
+        blocks.append(InputRichBlockFooter(text=spec["footer"]))
+    return InputRichMessage(blocks=blocks)
+
+
 async def _send_preview(bot: Bot, to_chat: int, extra: dict, reply_to=None) -> None:
     """一条文字消息 + fxtwitter 链接预览，大图显示在正文上方。
 
@@ -178,7 +243,7 @@ async def send_tweet_direct(bot: Bot, tw, extra: dict, to_chat: int,
     """
     mode, ui = extra["mode"], extra.get("ui")
     if mode == "text":
-        if ui == "card":
+        if ui in CARD_UIS:
             return await send_card(bot, to_chat, extra, reply_to)
         await _send_text(bot, to_chat, _body(extra), reply_to, keyboard(extra))
         return 1
@@ -186,8 +251,20 @@ async def send_tweet_direct(bot: Bot, tw, extra: dict, to_chat: int,
         await _send_preview(bot, to_chat, extra, reply_to)
         return 1
 
+    if ui == "merged" and tw.media:
+        # 合一：整条一条富文本。不成（客户端 / 接口不认、URL 被拒……）就照「卡片」发，
+        # 这时用户还什么都没收到，不会重复
+        try:
+            await bot.send_rich_message(to_chat, merged_message(extra, tw.media),
+                                        reply_parameters=_rp(reply_to))
+            return 1
+        except TelegramRetryAfter:
+            raise
+        except Exception as e:  # noqa: BLE001
+            log.info("合一发送失败，改为相册 + 卡片: %s", e)
+
     markup = None
-    if ui == "card":
+    if ui in CARD_UIS:
         cap = None
     elif ui == "buttons":
         cap = extra["ui_html"] if extra.get("ui_caption") else None
@@ -230,7 +307,7 @@ async def send_tweet_direct(bot: Bot, tw, extra: dict, to_chat: int,
         raise UrlRejected(str(e)) from e
 
     # 媒体已经送达，这之后的失败不能再回退，否则用户会收到两份
-    if ui == "card":
+    if ui in CARD_UIS:
         return len(media) + await send_card(bot, to_chat, extra)
     if ui == "buttons":
         if not extra.get("ui_caption"):
@@ -257,7 +334,7 @@ async def deliver_tweet(
     """
     mode, ui = extra.get("mode"), extra.get("ui")
     if mode == "text":
-        if ui == "card":
+        if ui in CARD_UIS:
             return await send_card(bot, to_chat, extra, reply_to)
         await _send_text(bot, to_chat, _body(extra), reply_to, keyboard(extra))
         return 1
@@ -269,7 +346,9 @@ async def deliver_tweet(
         raise DeliverError("中转频道里没有拿到媒体")
 
     album = len(relay_ids) > 1 and not extra.get("split")
-    if ui == "card":
+    # 合一要媒体的 URL 或 file_id；慢通道只有中转频道里的消息 id，bot 拿不到
+    # file_id，所以合一在这里退成「卡片」（相册 + 卡片两条）
+    if ui in CARD_UIS:
         # 中转副本上挂的是经典说明（fw 转发用），复制给用户时去掉，文字走卡片
         n = await deliver(bot, relay_channel, relay_ids, to_chat, reply_to,
                           is_album=album, remove_caption=True)

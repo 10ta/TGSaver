@@ -72,7 +72,7 @@ def _isolate(monkeypatch):
     monkeypatch.setattr(prefs, "defaults",
                         lambda: prefs.Prefs(tweet_mode=prefs.tweet.TWEET_MODE
                                             if prefs.tweet.TWEET_MODE in prefs.TWEET_MODES
-                                            else "auto", rich_ui=False))
+                                            else "auto", ui_style="classic"))
     return fake
 
 

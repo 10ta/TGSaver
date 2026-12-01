@@ -11,8 +11,11 @@
     tg_source     TG 来源名   默认隐藏。TG 组装时来源名和 #用户名的总闸，
                               打开后再分别受「昵称」「来源」控制
     pack_delete   组装后删除  默认不删。/pack 之后删掉你转发来的原消息
-    rich_ui       说明样式    默认按钮卡片：推文单媒体 / 预览 / 纯文字把原帖和 via
-                              做成按钮，相册后面跟一条富文本卡片；关掉回到经典。
+    ui_style      说明样式    rich（默认，按钮卡片）/ merged（合一）/ classic（经典）轮换。
+                              按钮卡片：单媒体 / 预览 / 纯文字把原帖和 via 做成按钮，
+                              相册后面跟一条富文本卡片；合一：相册连同文字和按钮
+                              整条做成一条富文本消息（媒体是拼图块）；经典：老样子。
+                              旧的 rich_ui 开关自动迁移。
                               fw：bot 是去向频道的发帖管理员时由 bot 发同样的一份，
                               否则 user 账号转发经典（隐藏来源会丢按钮、卡片藏不住来源）
     tweet_mode    推文形态    auto / preview / media 轮换
@@ -35,6 +38,7 @@ import tweet
 log = logging.getLogger("prefs")
 
 TWEET_MODES = ("auto", "preview", "media")
+UI_STYLES = ("rich", "merged", "classic")
 
 
 @dataclass(frozen=True)
@@ -46,12 +50,12 @@ class Prefs:
     cap_via: bool = True
     tg_source: bool = False
     pack_delete: bool = False
-    rich_ui: bool = True
+    ui_style: str = "rich"
     tweet_mode: str = "auto"
 
     def ui(self) -> str:
         """推文说明样式，传给 tweet.plan / plan_batch。"""
-        return "rich" if self.rich_ui else "classic"
+        return self.ui_style
 
     def tweet_show(self) -> tweet.Show:
         """推文说明里放哪几部分。"""
@@ -67,7 +71,7 @@ class Prefs:
 
 
 CAP_KEYS = ("cap_text", "cap_source", "cap_name", "cap_via")
-BOOL_KEYS = ("keep_spoiler", *CAP_KEYS, "tg_source", "pack_delete", "rich_ui")
+BOOL_KEYS = ("keep_spoiler", *CAP_KEYS, "tg_source", "pack_delete")
 # 改过名的旧键 → 新键。库里存的、聊天里旧按钮上的都按新键处理
 RENAMED = {"tw_name": "cap_name"}
 
@@ -91,12 +95,19 @@ def _decode(raw) -> Prefs:
     for old, new in RENAMED.items():
         if old in data:
             data.setdefault(new, data.pop(old))
+    if "rich_ui" in data:                   # 旧的开关 → 三选一
+        old = data.pop("rich_ui")
+        if old is False:
+            data.setdefault("ui_style", "classic")
     clean = {}
     for k, v in data.items():
         if k not in names:
             continue                        # 已废弃的项，忽略
         if k == "tweet_mode":
             if v in TWEET_MODES:
+                clean[k] = v
+        elif k == "ui_style":
+            if v in UI_STYLES:
                 clean[k] = v
         elif isinstance(v, bool):
             clean[k] = v
@@ -120,6 +131,7 @@ async def update(user_id: int, **changes) -> Prefs:
 # ------------------------------------------------------------------ 界面
 
 _MODE_TEXT = {"auto": "自动", "preview": "预览", "media": "原始媒体"}
+_UI_TEXT = {"rich": "按钮卡片", "merged": "合一", "classic": "经典"}
 
 SETTING_TEXT = (
     "<b>⚙️ 设置</b>　点按钮切换，立即生效\n\n"
@@ -130,6 +142,7 @@ SETTING_TEXT = (
     "打开后再看昵称、来源两个开关）\n"
     "<b>组装后删除</b>　/pack 之后删掉你转发来的原消息\n"
     "<b>说明样式</b>　按钮卡片：原帖和 via 做成按钮，相册后面跟一张文字卡片；"
+    "合一：相册、文字、按钮整条做成一条富文本（旧客户端整条看不到）；"
     "经典：全部写在说明里。fw 去向要新样式需把 bot 设为该频道的发帖管理员\n"
     "<b>推文形态</b>　自动：预览有媒体就发预览，没有就发原始媒体"
 )
@@ -152,7 +165,7 @@ def keyboard(p: Prefs, last_forward: str | None) -> InlineKeyboardMarkup:
         [on("文案", "cap_text"), on("来源", "cap_source")],
         [on("昵称", "cap_name"), on("via", "cap_via")],
         [on("TG 来源名", "tg_source"), on("组装后删除", "pack_delete")],
-        [b(f"说明样式：{'按钮卡片' if p.rich_ui else '经典'}", "rich_ui")],
+        [b(f"说明样式：{_UI_TEXT[p.ui_style]}", "ui_style")],
         [b(f"推文形态：{_MODE_TEXT[p.tweet_mode]}", "tweet_mode")],
     ]
     if last_forward:
@@ -165,6 +178,9 @@ def toggle(p: Prefs, key: str) -> dict:
     if key == "tweet_mode":
         i = TWEET_MODES.index(p.tweet_mode)
         return {"tweet_mode": TWEET_MODES[(i + 1) % len(TWEET_MODES)]}
+    if key in ("ui_style", "rich_ui"):      # rich_ui：聊天里旧面板上的按钮
+        i = UI_STYLES.index(p.ui_style)
+        return {"ui_style": UI_STYLES[(i + 1) % len(UI_STYLES)]}
     key = RENAMED.get(key, key)
     if key in BOOL_KEYS:
         return {key: not getattr(p, key)}
