@@ -116,6 +116,8 @@ class Runner:
         self._tasks: list[asyncio.Task] = []
         self._active: dict[int, Job] = {}      # task_id -> Job，正在跑的
         self._started = time.time()
+        # fw 去向 -> (bot 能发帖时的 chat id 或 None, 查询时间)，见 _bot_post_target
+        self._bot_post: dict[str, tuple[Optional[int], float]] = {}
 
     # ------------------------------------------------------------ 生命周期
 
@@ -471,10 +473,72 @@ class Runner:
         else:
             await self._say(job, "⚠️ 转发失败：中转频道里没有可转发的消息。")
 
+    BOT_POST_TTL = 600      # 「bot 能不能在去向发帖」的结果缓存多久（秒）
+
+    async def _bot_post_target(self, target: str) -> Optional[int]:
+        """bot 能直接在这个 fw 去向发帖时返回它的 chat id，否则 None。
+
+        只认频道：频道帖子的作者显示频道本身，看不出 bot（频道关掉「消息署名」）。
+        群里 bot 发的消息会直接显示成 bot，所以群一律不走这条路。
+        结果缓存一会儿，免得每次 fw 都查两次接口；查不到当作不能发。
+        """
+        now = time.monotonic()
+        hit = self._bot_post.get(target)
+        if hit and now - hit[1] < self.BOT_POST_TTL:
+            return hit[0]
+        chat_id = None
+        try:
+            chat = await self.bot.get_chat(
+                int(target) if target.lstrip("-").isdigit() else target)
+            if chat.type == "channel":
+                mem = await self.bot.get_chat_member(chat.id, self.bot.id)
+                if mem.status == "creator" or (
+                        mem.status == "administrator"
+                        and getattr(mem, "can_post_messages", False)):
+                    chat_id = chat.id
+        except Exception as e:  # noqa: BLE001
+            log.debug("bot 查不到 fw 去向 %s，交给 user 账号: %s", target, e)
+        self._bot_post[target] = (chat_id, now)
+        return chat_id
+
+    async def _bot_forward_tweet(self, job: Job, relayed: bool) -> bool:
+        """按钮卡片样式下，bot 能在去向频道发帖就直接发一份和本人一样的。
+
+        user 账号的隐藏来源转发会丢掉 inline 按钮，富文本卡片又隐藏不了来源，
+        所以要新样式只能由 bot 自己发。返回 False 表示这条路不适用（经典样式、
+        bot 不是去向频道的发帖管理员、或直发在送达任何东西之前就被拒），
+        调用方照旧走 user 账号转发经典样式。
+        relayed：慢通道，媒体已在中转频道，从那儿复制；否则按 URL 再发一次。
+        """
+        if not job.extra or job.extra.get("kind") != "tweet" or not job.extra.get("ui"):
+            return False
+        target = await self._bot_post_target(job.forward_to)
+        if target is None:
+            return False
+        try:
+            if relayed:
+                await sender.deliver_tweet(self.bot, job.relay_chat_id,
+                                           job.relay_ids or [], job.extra, target, None)
+            else:
+                await sender.send_tweet_direct(self.bot, job.tweet, job.extra,
+                                               target, None)
+        except sender.UrlRejected as e:
+            log.info("task=%s bot 直发去向被拒，改由 user 账号转发: %s", job.task_id, e)
+            return False
+        except Exception as e:  # noqa: BLE001
+            log.warning("task=%s bot 发到去向失败: %s", job.task_id, e)
+            await self._say(job, f"⚠️ 转发失败：{e}")
+            return True
+        log.info("task=%s 已由 bot 直接发到 %s（按钮卡片样式）",
+                 job.task_id, job.forward_to)
+        await self._drop_status(job)
+        return True
+
     async def _forward_tweet(self, job: Job) -> None:
         """带 fw 时，由 user 账号把消息生成在中转频道里，再从那儿转出去。
 
         bot 发的东西转不了（那会露出 bot），所以这条路不经过 bot。
+        按钮卡片样式且 bot 能在去向频道发帖时不走这里，见 _bot_forward_tweet。
         媒体优先把 URL 交给 Telegram 自己拉，本机零流量；拉不动才下载上传。
         """
         tw, extra = job.tweet, job.extra
@@ -538,7 +602,8 @@ class Runner:
                                          extra=json.dumps(job.extra))
                     await db.bump_usage(job.owner_id, 0)
                     if job.forward_to:
-                        await self._forward_tweet(job)
+                        if not await self._bot_forward_tweet(job, relayed=False):
+                            await self._forward_tweet(job)
                     else:
                         await self._drop_status(job)
                     return
@@ -801,7 +866,7 @@ class Runner:
         if job.forward_to:
             if (job.extra or {}).get("split"):
                 note = " ".join(x for x in (note, self._no_fw(job)) if x)
-            else:
+            elif not await self._bot_forward_tweet(job, relayed=True):
                 await self._forward_from_relay(job)
 
         if note:

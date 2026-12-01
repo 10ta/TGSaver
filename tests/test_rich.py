@@ -288,3 +288,121 @@ async def test_reply_falls_back(fails):
 def test_bar():
     assert rich.bar(0) == "▱" * 10 and rich.bar(100) == "▰" * 10
     assert rich.bar(38) == "▰▰▰▰▱▱▱▱▱▱"
+
+
+# ================================================================ fw：bot 直接发到去向频道
+
+import taskqueue  # noqa: E402
+
+
+class FwBot(Bot):
+    id = 777
+
+    def __init__(self, chat_type="channel", status="administrator", can_post=True,
+                 missing=False, **kw):
+        super().__init__(**kw)
+        self.chat = (chat_type, status, can_post, missing)
+        self.lookups = 0
+
+    async def get_chat(self, target):
+        self.lookups += 1
+        if self.chat[3]:
+            raise RuntimeError("chat not found")
+        return SimpleNamespace(id=-100555, type=self.chat[0])
+
+    async def get_chat_member(self, chat_id, user_id):
+        assert user_id == 777
+        return SimpleNamespace(status=self.chat[1], can_post_messages=self.chat[2])
+
+
+def _runner(bot):
+    r = taskqueue.Runner(bot)
+    r.said = []
+
+    async def say(job, text):
+        r.said.append(text)
+
+    async def drop(job):
+        r.said.append("drop")
+    r._say, r._drop_status = say, drop
+    return r
+
+
+def _job(extra, tw=None, relay=None):
+    return SimpleNamespace(task_id=1, forward_to="@mych", extra=extra, tweet=tw,
+                           relay_chat_id=-100 if relay else None, relay_ids=relay)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kw,ok", [
+    ({}, True),
+    ({"status": "creator", "can_post": None}, True),
+    ({"chat_type": "supergroup"}, False),
+    ({"can_post": False}, False),
+    ({"status": "member"}, False),
+    ({"missing": True}, False),
+])
+async def test_bot_post_target(kw, ok):
+    bot = FwBot(**kw)
+    r = _runner(bot)
+    assert (await r._bot_post_target("@mych") == -100555) is ok
+    await r._bot_post_target("@mych")
+    assert bot.lookups == 1, "结果要缓存"
+
+
+@pytest.mark.asyncio
+async def test_bot_fw_sends_same_card_to_channel():
+    bot = FwBot()
+    r = _runner(bot)
+    t = _tw(n=2)
+    assert await r._bot_forward_tweet(_job(tweet.plan(t, mode="media", ui="rich"), t),
+                                      relayed=False)
+    assert bot.names() == ["group", "rich"]
+    assert bot.calls[0][1][0] == -100555 and bot.calls[1][1][0] == -100555
+    assert r.said == ["drop"]
+
+
+@pytest.mark.asyncio
+async def test_bot_fw_relayed_copies_from_relay():
+    bot = FwBot()
+    r = _runner(bot)
+    extra = tweet.plan(_tw(n=1), mode="media", ui="rich")
+    assert await r._bot_forward_tweet(_job(extra, relay=[7]), relayed=True)
+    (name, _, kw), = bot.calls
+    assert name == "copy" and kw["chat_id"] == -100555 and kw["reply_markup"]
+
+
+@pytest.mark.asyncio
+async def test_bot_fw_not_used_for_classic_or_without_admin():
+    t = _tw(n=2)
+    bot = FwBot()
+    assert not await _runner(bot)._bot_forward_tweet(_job(tweet.plan(t, mode="media"), t),
+                                                     relayed=False)
+    bot = FwBot(status="member")
+    assert not await _runner(bot)._bot_forward_tweet(
+        _job(tweet.plan(t, mode="media", ui="rich"), t), relayed=False)
+    assert bot.calls == [], "不能发时什么都不发，交给 user 账号"
+
+
+@pytest.mark.asyncio
+async def test_bot_fw_url_rejected_falls_back(monkeypatch):
+    async def reject(*a, **kw):
+        raise sender.UrlRejected("nope")
+    monkeypatch.setattr(sender, "send_tweet_direct", reject)
+    r = _runner(FwBot())
+    t = _tw(n=2)
+    assert not await r._bot_forward_tweet(_job(tweet.plan(t, mode="media", ui="rich"), t),
+                                          relayed=False)
+    assert r.said == []
+
+
+@pytest.mark.asyncio
+async def test_bot_fw_other_error_reported(monkeypatch):
+    async def boom(*a, **kw):
+        raise RuntimeError("CHAT_WRITE_FORBIDDEN")
+    monkeypatch.setattr(sender, "send_tweet_direct", boom)
+    r = _runner(FwBot())
+    t = _tw(n=2)
+    assert await r._bot_forward_tweet(_job(tweet.plan(t, mode="media", ui="rich"), t),
+                                      relayed=False)
+    assert r.said == ["⚠️ 转发失败：CHAT_WRITE_FORBIDDEN"]
