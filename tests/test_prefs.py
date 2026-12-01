@@ -117,12 +117,16 @@ def test_keyboard_labels():
     kb = prefs.keyboard(prefs.Prefs(), None)
     texts = [[b.text for b in r] for r in kb.inline_keyboard]
     assert texts == [["剧透：去掉"], ["✅ 文案", "✅ 来源"], ["✅ 昵称", "✅ via"],
-                     ["TG 来源名：隐藏"], ["组装后删除原消息：否"], ["推文形态：自动"]]
+                     ["⬜ TG 来源名", "⬜ 组装后删除"], ["说明样式：按钮卡片"],
+                     ["推文形态：自动"]]
+    styles = [[b.style for b in r] for r in kb.inline_keyboard]
+    assert styles[1] == ["success", "success"] and styles[3] == [None, None]
     assert all(b.callback_data.startswith("pf:") for r in kb.inline_keyboard for b in r)
     kb = prefs.keyboard(prefs.Prefs(cap_via=False), None)
     assert kb.inline_keyboard[2][1].text == "⬜ via"
     kb = prefs.keyboard(prefs.Prefs(), "@optv4")
-    assert kb.inline_keyboard[-1][0].text.startswith("fw 默认去向：@optv4")
+    assert kb.inline_keyboard[-1][0].text == "清除 fw 默认去向（@optv4）"
+    assert kb.inline_keyboard[-1][0].style == "danger"
 
 
 class _Q:
@@ -146,7 +150,7 @@ async def test_press_toggles_and_refreshes(fresh):
     q = _Q("pf:tg_source")
     await prefs.on_press(q)
     assert (await prefs.get(42)).tg_source
-    assert q.markups[0].inline_keyboard[3][0].text == "TG 来源名：显示"
+    assert q.markups[0].inline_keyboard[3][0].text == "✅ TG 来源名"
     assert q.toasts == ["已保存"]
 
 
@@ -226,8 +230,8 @@ async def test_runner_uses_prefs_for_tweet(monkeypatch):
     import taskqueue
     seen = {}
 
-    def fake_plan(tw, mode=None, show=tweet.SHOW_ALL):
-        seen.update(mode=mode, show=show)
+    def fake_plan(tw, mode=None, show=tweet.SHOW_ALL, ui="classic"):
+        seen.update(mode=mode, show=show, ui=ui)
         return {"kind": "tweet", "mode": "text", "html": "x", "caption": False,
                 "url": tw.url, "preview_url": tw.preview_url}
 
@@ -244,7 +248,7 @@ async def test_runner_uses_prefs_for_tweet(monkeypatch):
     job = taskqueue.Job(1, 42, "https://x.com/a/status/1", 9, 5)
     job.prefs = prefs.Prefs(cap_name=False, tweet_mode="media")
     await r._run_tweet(job, "fast")
-    assert seen == {"mode": "media", "show": NO_NAME}
+    assert seen == {"mode": "media", "show": NO_NAME, "ui": "rich"}
 
 
 # ================================================================ TG 来源名开关

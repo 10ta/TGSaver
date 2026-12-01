@@ -11,6 +11,9 @@
     tg_source     TG 来源名   默认隐藏。TG 组装时来源名和 #用户名的总闸，
                               打开后再分别受「昵称」「来源」控制
     pack_delete   组装后删除  默认不删。/pack 之后删掉你转发来的原消息
+    rich_ui       说明样式    默认按钮卡片：推文单媒体 / 预览 / 纯文字把原帖和 via
+                              做成按钮，相册后面跟一条富文本卡片；关掉回到经典。
+                              fw 转发那份始终是经典（user 账号发不了按钮和富文本）
     tweet_mode    推文形态    auto / preview / media 轮换
     fw 默认去向   只能清除；设置去向仍然用 `fw 去向`
 """
@@ -42,7 +45,12 @@ class Prefs:
     cap_via: bool = True
     tg_source: bool = False
     pack_delete: bool = False
+    rich_ui: bool = True
     tweet_mode: str = "auto"
+
+    def ui(self) -> str:
+        """推文说明样式，传给 tweet.plan / plan_batch。"""
+        return "rich" if self.rich_ui else "classic"
 
     def tweet_show(self) -> tweet.Show:
         """推文说明里放哪几部分。"""
@@ -58,7 +66,7 @@ class Prefs:
 
 
 CAP_KEYS = ("cap_text", "cap_source", "cap_name", "cap_via")
-BOOL_KEYS = ("keep_spoiler", *CAP_KEYS, "tg_source", "pack_delete")
+BOOL_KEYS = ("keep_spoiler", *CAP_KEYS, "tg_source", "pack_delete", "rich_ui")
 # 改过名的旧键 → 新键。库里存的、聊天里旧按钮上的都按新键处理
 RENAMED = {"tw_name": "cap_name"}
 
@@ -120,28 +128,34 @@ SETTING_TEXT = (
     "<b>TG 来源名</b>　组装 Telegram 消息时写不写来源名和 #用户名（总闸，"
     "打开后再看昵称、来源两个开关）\n"
     "<b>组装后删除</b>　/pack 之后删掉你转发来的原消息\n"
+    "<b>说明样式</b>　按钮卡片：原帖和 via 做成按钮，相册后面跟一张文字卡片；"
+    "经典：全部写在说明里。fw 转发的那份始终是经典\n"
     "<b>推文形态</b>　自动：预览有媒体就发预览，没有就发原始媒体"
 )
 
 
 def keyboard(p: Prefs, last_forward: str | None) -> InlineKeyboardMarkup:
-    def btn(text: str, key: str) -> list[InlineKeyboardButton]:
-        return [InlineKeyboardButton(text=text, callback_data=f"pf:{key}")]
+    """开关按钮。开着的用 success（绿），清除类用 danger（红），其余默认色。
 
-    def cap(text: str, key: str) -> InlineKeyboardButton:
-        mark = "✅" if getattr(p, key) else "⬜"
-        return InlineKeyboardButton(text=f"{mark} {text}", callback_data=f"pf:{key}")
+    ✅/⬜ 留着：不认按钮颜色的旧客户端靠它看状态。
+    """
+    def b(text: str, key: str, style: str | None = None) -> InlineKeyboardButton:
+        return InlineKeyboardButton(text=text, callback_data=f"pf:{key}", style=style)
+
+    def on(text: str, key: str) -> InlineKeyboardButton:
+        v = getattr(p, key)
+        return b(f"{'✅' if v else '⬜'} {text}", key, "success" if v else None)
 
     rows = [
-        btn(f"剧透：{'保留' if p.keep_spoiler else '去掉'}", "keep_spoiler"),
-        [cap("文案", "cap_text"), cap("来源", "cap_source")],
-        [cap("昵称", "cap_name"), cap("via", "cap_via")],
-        btn(f"TG 来源名：{'显示' if p.tg_source else '隐藏'}", "tg_source"),
-        btn(f"组装后删除原消息：{'是' if p.pack_delete else '否'}", "pack_delete"),
-        btn(f"推文形态：{_MODE_TEXT[p.tweet_mode]}", "tweet_mode"),
+        [b(f"剧透：{'保留' if p.keep_spoiler else '去掉'}", "keep_spoiler")],
+        [on("文案", "cap_text"), on("来源", "cap_source")],
+        [on("昵称", "cap_name"), on("via", "cap_via")],
+        [on("TG 来源名", "tg_source"), on("组装后删除", "pack_delete")],
+        [b(f"说明样式：{'按钮卡片' if p.rich_ui else '经典'}", "rich_ui")],
+        [b(f"推文形态：{_MODE_TEXT[p.tweet_mode]}", "tweet_mode")],
     ]
     if last_forward:
-        rows.append(btn(f"fw 默认去向：{last_forward}（点击清除）", "fw_clear"))
+        rows.append([b(f"清除 fw 默认去向（{last_forward}）", "fw_clear", "danger")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 

@@ -67,6 +67,12 @@ def _isolate(monkeypatch):
         return fake
     monkeypatch.setattr(tweet, "_api_session", sess)
     monkeypatch.setattr(tweet, "_probe_blocked_until", 0.0)
+    # 这里的调度器测试验证经典样式；按钮卡片样式在 test_rich.py
+    import prefs
+    monkeypatch.setattr(prefs, "defaults",
+                        lambda: prefs.Prefs(tweet_mode=prefs.tweet.TWEET_MODE
+                                            if prefs.tweet.TWEET_MODE in prefs.TWEET_MODES
+                                            else "auto", rich_ui=False))
     return fake
 
 

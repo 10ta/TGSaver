@@ -5,14 +5,18 @@ copyMessage / copyMessages 是服务端引用操作，不算 bot 上传，
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramRetryAfter
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
     InputMediaPhoto,
     InputMediaVideo,
+    InputRichMessage,
     LinkPreviewOptions,
     ReplyParameters,
 )
@@ -31,8 +35,12 @@ async def deliver(
     to_chat: int,
     reply_to: int | None,
     is_album: bool,
+    remove_caption: bool = False,
 ) -> int:
-    """把中转频道里的若干条消息复制给用户，返回复制成功的条数。"""
+    """把中转频道里的若干条消息复制给用户，返回复制成功的条数。
+
+    remove_caption：卡片样式下相册不带说明（中转副本上的经典说明留给 fw 用）。
+    """
     if not relay_ids:
         raise DeliverError("中转频道里没有拿到消息")
 
@@ -44,6 +52,7 @@ async def deliver(
                 chat_id=to_chat,
                 from_chat_id=relay_channel,
                 message_ids=relay_ids,
+                remove_caption=remove_caption or None,
             )
             return len(res)
         except TelegramRetryAfter:
@@ -59,6 +68,7 @@ async def deliver(
             from_chat_id=relay_channel,
             message_id=mid,
             reply_parameters=rp,
+            **({"caption": ""} if remove_caption else {}),
         )
         n += 1
     return n
@@ -80,12 +90,64 @@ def _rp(reply_to):
 _NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
 
-async def _send_text(bot: Bot, to_chat: int, html_text: str, reply_to=None) -> None:
+async def _send_text(bot: Bot, to_chat: int, html_text: str, reply_to=None,
+                     markup=None) -> None:
     # 关掉链接预览：正文里的外链、以及「原文链接」本身都会生成预览卡片，
     # 把消息撑得很长
     await bot.send_message(to_chat, html_text, parse_mode="HTML",
                            reply_parameters=_rp(reply_to),
-                           link_preview_options=_NO_PREVIEW)
+                           link_preview_options=_NO_PREVIEW,
+                           **({"reply_markup": markup} if markup else {}))
+
+
+# ------------------------------------------------------------ 按钮与卡片
+# 叠加字段的含义见 tweet.rich_overlay。没有 ui 字段就是经典样式。
+
+def keyboard(extra: dict):
+    """按钮样式（C）的 inline 键盘，没有按钮返回 None。"""
+    rows = extra.get("buttons") or []
+    if not rows:
+        return None
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text=b["text"], url=b["url"], style=b.get("style"))
+        for b in row] for row in rows])
+
+
+def _body(extra: dict) -> str:
+    """文字 / 预览形态要发的正文。"""
+    return extra["ui_html"] if extra.get("ui") == "buttons" else extra["html"]
+
+
+async def send_card(bot: Bot, to_chat: int, extra: dict, reply_to=None) -> int:
+    """卡片（D）。媒体已经送达，所以这里不往外抛：
+
+    富文本发不出去（客户端 / 接口不认、HTML 被拒）就改发经典文字，
+    再失败只记日志。限流等一次再试。返回发出的条数。
+    """
+    card = extra.get("card")
+    if not card:
+        return 0
+    for attempt in (1, 2):
+        try:
+            await bot.send_rich_message(to_chat, InputRichMessage(html=card),
+                                        reply_parameters=_rp(reply_to))
+            return 1
+        except TelegramRetryAfter as e:
+            if attempt == 2:
+                break
+            await asyncio.sleep(e.retry_after)
+        except Exception as e:  # noqa: BLE001
+            log.warning("卡片发送失败，改发经典文字: %s", e)
+            break
+    fb = extra.get("fallback_html")
+    if not fb:
+        return 0
+    try:
+        await _send_text(bot, to_chat, fb, reply_to)
+        return 1
+    except Exception as e:  # noqa: BLE001
+        log.warning("卡片的回退文字也没发出去: %s", e)
+        return 0
 
 
 async def _send_preview(bot: Bot, to_chat: int, extra: dict, reply_to=None) -> None:
@@ -95,8 +157,9 @@ async def _send_preview(bot: Bot, to_chat: int, extra: dict, reply_to=None) -> N
     预览单独用 fxtwitter，两者互不影响。
     """
     await bot.send_message(
-        to_chat, extra["html"], parse_mode="HTML",
+        to_chat, _body(extra), parse_mode="HTML",
         reply_parameters=_rp(reply_to),
+        **({"reply_markup": keyboard(extra)} if keyboard(extra) else {}),
         # is_disabled 必须显式给 False：不给的话 aiogram 会去取 bot 全局默认值，
         # 哪天全局默认改成禁用预览，这里就会悄悄失效
         link_preview_options=LinkPreviewOptions(
@@ -113,16 +176,27 @@ async def send_tweet_direct(bot: Bot, tw, extra: dict, to_chat: int,
     毫秒级完成。Bot API 对 URL 有大小限制（照片 5MB、其他 20MB），
     超了会报 BadRequest，这里转成 UrlRejected 让调用方回退。
     """
-    mode = extra["mode"]
+    mode, ui = extra["mode"], extra.get("ui")
     if mode == "text":
-        await _send_text(bot, to_chat, extra["html"], reply_to)
+        if ui == "card":
+            return await send_card(bot, to_chat, extra, reply_to)
+        await _send_text(bot, to_chat, _body(extra), reply_to, keyboard(extra))
         return 1
     if mode == "preview":
         await _send_preview(bot, to_chat, extra, reply_to)
         return 1
 
-    cap = extra["html"] if extra.get("caption") else None
+    markup = None
+    if ui == "card":
+        cap = None
+    elif ui == "buttons":
+        cap = extra["ui_html"] if extra.get("ui_caption") else None
+        markup = keyboard(extra) if cap else None
+    else:
+        cap = extra["html"] if extra.get("caption") else None
     kw = {"caption": cap, "parse_mode": "HTML"} if cap else {}
+    if markup:
+        kw["reply_markup"] = markup
     rp = _rp(reply_to)
     media = tw.media
 
@@ -143,7 +217,7 @@ async def send_tweet_direct(bot: Bot, tw, extra: dict, to_chat: int,
         else:
             group = []
             for i, m in enumerate(media):
-                ikw = kw if i == 0 else {}
+                ikw = {k: v for k, v in kw.items() if k != "reply_markup"} if i == 0 else {}
                 if m.kind == "photo":
                     group.append(InputMediaPhoto(media=m.url, **ikw))
                 else:
@@ -155,8 +229,15 @@ async def send_tweet_direct(bot: Bot, tw, extra: dict, to_chat: int,
     except TelegramBadRequest as e:
         raise UrlRejected(str(e)) from e
 
+    # 媒体已经送达，这之后的失败不能再回退，否则用户会收到两份
+    if ui == "card":
+        return len(media) + await send_card(bot, to_chat, extra)
+    if ui == "buttons":
+        if not extra.get("ui_caption"):
+            await _send_text(bot, to_chat, extra["ui_html"], markup=keyboard(extra))
+            return len(media) + 1
+        return len(media)
     if mode == "media_long":
-        # 媒体已经送达，这之后的失败不能再回退，否则用户会收到两份
         await _send_text(bot, to_chat, extra["html"])
         return len(media) + 1
     return len(media)
@@ -174,9 +255,11 @@ async def deliver_tweet(
 
     说明文字在中转时就挂在第一项上了，copy 会原样带过来。
     """
-    mode = extra.get("mode")
+    mode, ui = extra.get("mode"), extra.get("ui")
     if mode == "text":
-        await _send_text(bot, to_chat, extra["html"], reply_to)
+        if ui == "card":
+            return await send_card(bot, to_chat, extra, reply_to)
+        await _send_text(bot, to_chat, _body(extra), reply_to, keyboard(extra))
         return 1
     if mode == "preview":
         await _send_preview(bot, to_chat, extra, reply_to)
@@ -186,6 +269,23 @@ async def deliver_tweet(
         raise DeliverError("中转频道里没有拿到媒体")
 
     album = len(relay_ids) > 1 and not extra.get("split")
+    if ui == "card":
+        # 中转副本上挂的是经典说明（fw 转发用），复制给用户时去掉，文字走卡片
+        n = await deliver(bot, relay_channel, relay_ids, to_chat, reply_to,
+                          is_album=album, remove_caption=True)
+        return n + await send_card(bot, to_chat, extra)
+    if ui == "buttons" and len(relay_ids) == 1:
+        on_media = bool(extra.get("ui_caption"))
+        await bot.copy_message(
+            chat_id=to_chat, from_chat_id=relay_channel, message_id=relay_ids[0],
+            caption=extra["ui_html"] if on_media else "", parse_mode="HTML",
+            reply_markup=keyboard(extra) if on_media else None,
+            reply_parameters=_rp(reply_to))
+        if on_media:
+            return 1
+        await _send_text(bot, to_chat, extra["ui_html"], markup=keyboard(extra))
+        return 2
+
     n = await deliver(bot, relay_channel, relay_ids, to_chat, reply_to,
                       is_album=album)
     if mode == "media_long":

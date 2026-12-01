@@ -34,6 +34,7 @@ import prefs
 import sender
 import stallguard
 import streamer
+import rich
 import tweet
 from config import CFG
 from parser import MsgRef, ParseError, batch_links, parse_link
@@ -435,7 +436,8 @@ class Runner:
         job.tweet = tw
         if job.extra is None or job.extra.get("kind") != "tweet":
             job.extra = tweet.plan(tw, mode=job.prefs.tweet_mode,
-                                   show=job.prefs.tweet_show())
+                                   show=job.prefs.tweet_show(),
+                                   ui=job.prefs.ui())
 
         if lane == "fast" and job.extra["mode"] == "preview" \
                 and job.prefs.tweet_mode == "auto" and not job.extra.get("checked"):
@@ -613,7 +615,8 @@ class Runner:
                 await db.update_task(job.task_id, extra=json.dumps(job.extra))
 
             job.extra, media = tweet.plan_batch([t for _, t in take], skipped,
-                                                show=job.prefs.tweet_show())
+                                                show=job.prefs.tweet_show(),
+                                                ui=job.prefs.ui())
             if rest_done:
                 job.extra = {**job.extra, "rest_done": True}
             job.tweet = tweet.Tweet(
@@ -745,7 +748,8 @@ class Runner:
         job.extra["checked"] = True
         if verdict == "missing":
             log.info("task=%s %s，改发原始媒体", job.task_id, why)
-            job.extra = {**tweet.plan(tw, mode="media", show=job.prefs.tweet_show()),
+            job.extra = {**tweet.plan(tw, mode="media", show=job.prefs.tweet_show(),
+                                     ui=job.prefs.ui()),
                          "checked": True}
             await self._say(job, f"{why}，改为发送原始媒体…")
 
@@ -881,7 +885,7 @@ class Runner:
         speed = done / elapsed if elapsed > 0 else 0
         eta = (total - done) / speed if speed > 0 else 0
         head = f"[{idx}/{n}] " if n > 1 else ""
-        text = (f"{head}{phase} {pct:.0f}% · "
+        text = (f"{head}{phase}\n{rich.bar(pct)} {pct:.0f}% · "
                 f"{streamer.human_size(done)}/{streamer.human_size(total)} · "
                 f"{streamer.human_size(int(speed))}/s · 剩余 {_dur(eta)}")
         self._keep(self._say(job, text))

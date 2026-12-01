@@ -30,6 +30,7 @@ import forward
 import menu
 import pack
 import prefs
+import rich
 import streamer
 import tweet
 from config import CFG
@@ -144,7 +145,8 @@ async def cmd_start(m: Message) -> None:
     if acl.is_owner(m.from_user.id):
         # 启动时机主若还没和 bot 建立会话，管理菜单会注册失败，这里补一次
         await menu.ensure_owner_menu(m.bot)
-    await m.reply(HELP)
+    # 富文本：一节一个折叠块；发不出去退回纯文本
+    await rich.reply(m, rich.fold_sections(HELP), HELP)
 
 
 @router.message(Command("status"))
@@ -175,7 +177,8 @@ async def cmd_status(m: Message) -> None:
     if pending:
         lines += ["", f"<b>队列</b>　快 {q['fast']} · 慢 {q['slow']}"
                   + (f" · 等待重试 {q['waiting']}" if q.get("waiting") else "")]
-    await m.reply("\n".join(lines))
+    # 富文本：两列表格；发不出去退回纯文本
+    await rich.reply(m, rich.table("状态", lines), "\n".join(lines))
 
 
 # 抓取的写法。只有一条规则：**数字永远是「第几条」**。

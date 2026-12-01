@@ -1,6 +1,7 @@
 telethon>=1.36,<2
 cryptg>=0.4
-aiogram>=3.7.0,<4
+# 要带按钮颜色（Bot API 9.4）和富文本消息（Bot API 10.3）的版本，3.34 实测可用
+aiogram>=3.34,<4
 aiosqlite>=0.20
 cryptography>=42.0
 python-dotenv>=1.0

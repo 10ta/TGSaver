@@ -19,7 +19,7 @@ import html
 import logging
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Optional
 
 from streamer import WebMedia
@@ -356,7 +356,8 @@ def id_tag(tw: Tweet) -> str:
     return to_hashtag(tw.screen_name)
 
 
-def build_html(tw: Tweet, limit: int, show: Show = SHOW_ALL) -> tuple[str, bool]:
+def build_html(tw: Tweet, limit: int, show: Show = SHOW_ALL,
+               buttons: bool = False) -> tuple[str, bool]:
     """组装消息 HTML。超长时截断正文，返回 (html, 是否截断)。
 
     格式：
@@ -369,18 +370,28 @@ def build_html(tw: Tweet, limit: int, show: Show = SHOW_ALL) -> tuple[str, bool]
     show 里关掉的部分不写：关昵称时引用块里只有正文，没有正文就不要引用块；
     关来源时没有原帖链接那一行；关 via 时没有署名。全关可能得到空串，
     要发文字消息的调用方用 _text_html 兜底。
+    buttons=True 是按钮样式（C）：原帖链接搬到按钮上，这一行只剩 #ID；
+    署名有链接时 via 也变成按钮，这里不写。
     超链接的 URL 不计入 Telegram 的长度限制，只有显示文字算。
     """
     name = tw.name.strip() or tw.screen_name
     tag = id_tag(tw)
     text = tw.text.strip() if show.text else ""
+    if buttons and via_button(show):
+        show = replace(show, via=False)
 
     head_plain = (f"{name} :" + (" " if text else "")) if show.name else ""
-    last_plain = (LINK_TEXT + (f" · {tag}" if tag else "")) if show.source else ""
+    if not show.source:
+        last_plain = ""
+    elif buttons:
+        last_plain = tag
+    else:
+        last_plain = LINK_TEXT + (f" · {tag}" if tag else "")
+    has_last = bool(last_plain)
     has_quote = show.name or bool(text)
-    overhead = (utf16_len(head_plain) + (1 if has_quote and show.source else 0)
+    overhead = (utf16_len(head_plain) + (1 if has_quote and has_last else 0)
                 + utf16_len(last_plain)
-                + _sign_len(show, has_quote or show.source))
+                + _sign_len(show, has_quote or has_last))
     budget = max(limit - overhead, 0)
 
     truncated = False
@@ -396,7 +407,9 @@ def build_html(tw: Tweet, limit: int, show: Show = SHOW_ALL) -> tuple[str, bool]
         quote = html.escape(text, quote=False)
     parts = [f"<blockquote>{quote}</blockquote>"] if quote else []
 
-    if show.source:
+    if has_last and buttons:
+        parts.append(html.escape(tag, quote=False))
+    elif has_last:
         last = f'<a href="{html.escape(tw.url, quote=True)}">{LINK_TEXT}</a>'
         if tag:
             last += " · " + html.escape(tag, quote=False)
@@ -410,7 +423,22 @@ def _text_html(tw: Tweet, show: Show) -> str:
     return body or build_html(tw, TEXT_LIMIT, LINK_ONLY)[0]
 
 
-def plan(tw: Tweet, mode: str | None = None, show: Show = SHOW_ALL) -> dict:
+def plan(tw: Tweet, mode: str | None = None, show: Show = SHOW_ALL,
+         ui: str = "classic") -> dict:
+    """决定呈现形态，返回可以直接落库的描述。见 _plan_classic。
+
+    ui="rich"（/setting 的说明样式选「按钮卡片」）时在经典描述上叠加
+    按钮或卡片（见 rich_overlay）。经典的 html 原样保留：fw 转发和卡片
+    发失败时的回退都用它。
+    """
+    extra = _plan_classic(tw, mode, show)
+    if ui == "rich":
+        extra.update(rich_overlay([(tw, "")], extra, show,
+                                  album=len(tw.media) > 1))
+    return extra
+
+
+def _plan_classic(tw: Tweet, mode: str | None, show: Show) -> dict:
     """决定呈现形态，返回可以直接落库的描述。
 
     text        纯文字推文，一条消息，不带预览（预览只会把正文再显示一遍）
@@ -583,8 +611,18 @@ def split_batch(pairs: list[tuple]) -> tuple[list[tuple], list[tuple]]:
     return take, []
 
 
-def plan_batch(tws: list, skipped: int = 0,
-               show: Show = SHOW_ALL) -> tuple[dict, list]:
+def plan_batch(tws: list, skipped: int = 0, show: Show = SHOW_ALL,
+               ui: str = "classic") -> tuple[dict, list]:
+    """多条推文合并，ui 同 plan。合并的结果在卡片样式下一律用卡片。"""
+    extra, media, entries = _plan_batch_classic(tws, skipped, show)
+    if ui == "rich":
+        extra.update(rich_overlay(entries, extra, show, album=True,
+                                  skipped=skipped))
+    return extra, media
+
+
+def _plan_batch_classic(tws: list, skipped: int,
+                        show: Show) -> tuple[dict, list, list]:
     """规划一条合并消息，返回 (落库用的描述, 按顺序排好的媒体列表)。
 
     合并必然走 media 逻辑：一条消息只能有一个链接预览，装不下多条推文的媒体。
@@ -601,13 +639,147 @@ def plan_batch(tws: list, skipped: int = 0,
         body, _ = build_batch_html(entries, TEXT_LIMIT, skipped, show)
         if not body:        # 开关全关也不能发空消息
             body, _ = build_batch_html(entries, TEXT_LIMIT, skipped, LINK_ONLY)
-        return {**base, "mode": "text", "html": body, "caption": False}, []
+        return {**base, "mode": "text", "html": body, "caption": False}, [], entries
 
     cap, fits = build_batch_html(entries, CAPTION_LIMIT, skipped, show)
     if fits:
-        return {**base, "mode": "media", "html": cap, "caption": True}, media
+        return {**base, "mode": "media", "html": cap, "caption": True}, media, entries
     body, _ = build_batch_html(entries, TEXT_LIMIT, skipped, show)
-    return {**base, "mode": "media_long", "html": body, "caption": False}, media
+    return {**base, "mode": "media_long", "html": body, "caption": False}, media, entries
+
+
+# ------------------------------------------------------------------ 按钮与卡片
+#
+# /setting「说明样式：按钮卡片」。媒体照旧用原生相册 / 单媒体发，只改文字部分：
+#   按钮（C） 单媒体、预览、纯文字：说明里留引用块和 #ID，原帖链接和 via
+#             变成消息下方的 inline 按钮
+#   卡片（D） 相册（含多条合并）：相册不带说明，后面跟一条富文本消息，
+#             逐条列出文字、长文折叠、原帖和 via 做成按钮
+# 相册挂不了 inline 按钮，所以才分两种。fw 转发由 user 账号完成，user 账号
+# 发不了按钮也发不了富文本，fw 那份一律保持经典样式。
+# 描述要落库，所以这里只产出可 JSON 化的数据，aiogram 对象在 sender 里现做。
+
+CARD_SHORT = 300        # 正文超过这么长就把后半截收进「展开全文」
+CARD_HEAD = 200         # 收起时留在外面的长度
+CARD_ITEM_MAX = 4000    # 单条正文上限，富文本整条 32768 字符，留足余量
+BTN_PER_ROW = 3
+
+
+def via_button(show: Show) -> bool:
+    """via 能不能做成按钮：开着、有署名、署名带链接。"""
+    return show.via and bool(SIGN_TEXT) and bool(SIGN_URL)
+
+
+def link_rows(entries: list[tuple], show: Show, *, card: bool = False) -> list[list[dict]]:
+    """按钮行：[[{"text","url","style"}]]。
+
+    原帖按钮用 primary（主色实心）。via 在富文本卡片里用 link 样式；
+    inline 键盘的 style 只认 danger / success / primary，所以那里不带样式。
+    """
+    rows: list[list[dict]] = []
+    if show.source:
+        btns = []
+        for tw, label in entries:
+            if label:
+                text = f"原帖 {label}"
+            elif len(entries) == 1:
+                text = LINK_TEXT
+            else:
+                text = f"原帖 · {tw.screen_name or tw.name}"
+            btns.append({"text": text, "url": tw.url, "style": "primary"})
+        rows += [btns[i:i + BTN_PER_ROW] for i in range(0, len(btns), BTN_PER_ROW)]
+    if via_button(show):
+        rows.append([{"text": f"via {SIGN_TEXT}", "url": SIGN_URL,
+                      "style": "link" if card else None}])
+    return rows
+
+
+def _split_long(text: str) -> tuple[str, str]:
+    """长文拆成 (露在外面的, 折叠起来的)。尽量在换行处断开。"""
+    text = text[:CARD_ITEM_MAX]
+    if len(text) <= CARD_SHORT:
+        return text, ""
+    cut = text.rfind("\n", 0, CARD_HEAD)
+    if cut < CARD_HEAD // 3:
+        cut = CARD_HEAD
+    return text[:cut].rstrip(), text[cut:].strip()
+
+
+def _paras(text: str) -> str:
+    """一行一个段落。富文本 HTML 没有 <br>，换行只能靠分段。"""
+    esc = lambda x: html.escape(x, quote=False)     # noqa: E731
+    return "".join(f"<p>{esc(line)}</p>" for line in text.split("\n") if line.strip())
+
+
+def card_html(entries: list[tuple], show: Show, skipped: int = 0) -> str:
+    """卡片（D）的富文本 HTML。什么都不显示时返回空串，调用方不发卡片。"""
+    esc = lambda x: html.escape(x, quote=False)     # noqa: E731
+    blocks = []
+    for tw, label in entries:
+        name = (tw.name.strip() or tw.screen_name) if show.name else ""
+        tag = id_tag(tw) if show.source else ""
+        text = tw.text.strip() if show.text else ""
+        part = ""
+        head = [x for x in (label and f"<b>{esc(label)}</b>",
+                            name and f"<b>{esc(name)}</b>",
+                            tag and esc(tag)) if x]
+        if head:
+            part += "<p>" + " · ".join(head) + "</p>"
+        if text:
+            short, more = _split_long(text)
+            part += _paras(short + ("…" if more else ""))
+            if more:
+                n = len(more)
+                part += (f"<details><summary>展开全文（还有 {n} 字）</summary>"
+                         f"{_paras(more)}</details>")
+        if part:
+            blocks.append(part)
+    body = "<hr/>".join(blocks)
+    if skipped:
+        body += f"<p>{esc(SKIP_NOTE.format(n=skipped))}</p>"
+    for row in link_rows(entries, show, card=True):
+        body += "<tg-button-row>" + "".join(
+            '<tg-button type="url"'
+            + (f' style="{b["style"]}"' if b["style"] else "")
+            + f' url="{html.escape(b["url"], quote=True)}">{esc(b["text"])}</tg-button>'
+            for b in row) + "</tg-button-row>"
+    if show.via and SIGN_TEXT and not SIGN_URL:
+        body += f"<footer>via {esc(SIGN_TEXT)}</footer>"
+    return body
+
+
+def rich_overlay(entries: list[tuple], extra: dict, show: Show, *,
+                 album: bool, skipped: int = 0) -> dict:
+    """在经典描述上叠加的字段。
+
+    ui="card"   card 是富文本 HTML（空串 = 不发卡片），fallback_html 是卡片
+                发失败时改发的经典文字
+    ui="buttons" ui_html 是说明或正文，ui_caption 表示挂在媒体上（否则媒体
+                不带说明、ui_html 另发一条），buttons 是按钮行
+    """
+    mode = extra["mode"]
+    # 多条合并一律卡片；单条推文只有真的发成相册时才用卡片，
+    # 预览和纯文字是一条普通消息，挂得了按钮
+    if len(entries) > 1 or (album and mode not in ("text", "preview")):
+        if len(entries) > 1:
+            fb, _ = build_batch_html(entries, TEXT_LIMIT, skipped, show)
+            fb = fb or build_batch_html(entries, TEXT_LIMIT, skipped, LINK_ONLY)[0]
+        else:
+            fb = _text_html(entries[0][0], show)
+        return {"ui": "card", "card": card_html(entries, show, skipped),
+                "fallback_html": fb}
+
+    tw = entries[0][0]
+    rows = link_rows(entries, show)
+    if mode in ("text", "preview"):
+        body, _ = build_html(tw, TEXT_LIMIT, show, buttons=True)
+        return {"ui": "buttons", "ui_html": body or _text_html(tw, show),
+                "ui_caption": False, "buttons": rows}
+    cap, cut = build_html(tw, CAPTION_LIMIT, show, buttons=True)
+    if not cut:
+        return {"ui": "buttons", "ui_html": cap, "ui_caption": True, "buttons": rows}
+    body, _ = build_html(tw, TEXT_LIMIT, show, buttons=True)
+    return {"ui": "buttons", "ui_html": body, "ui_caption": False, "buttons": rows}
 
 
 # ------------------------------------------------------------------ 预览检查
