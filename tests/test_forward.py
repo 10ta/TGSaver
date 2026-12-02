@@ -514,19 +514,19 @@ def test_credential_check_looks_at_session_owner():
 # ================================================================ 裸用户名与提示
 
 @pytest.mark.parametrize("text,target", [
-    ("https://x.com/a/status/123 fw optv4", "optv4"),
-    ("https://x.com/a/status/123 FW optv4", "optv4"),
-    ("fw optv4", "optv4"),
+    ("https://x.com/a/status/123 fw mychannel", "mychannel"),
+    ("https://x.com/a/status/123 FW mychannel", "mychannel"),
+    ("fw mychannel", "mychannel"),
     ("link fw my_channel_01 nosp", "my_channel_01"),
 ])
 def test_bare_username_target(text, target):
-    """用户最自然的写法 `fw optv4`，以前根本不被当成指令，静默不转发。"""
+    """用户最自然的写法 `fw mychannel`，以前根本不被当成指令，静默不转发。"""
     has, got, _ = parse_forward(text)
     assert has and got == target
 
 
 def test_bare_username_normalized_with_at():
-    assert forward.normalize("optv4") == "@optv4"
+    assert forward.normalize("mychannel") == "@mychannel"
     assert forward.normalize("My_Chan") == "@My_Chan"
 
 
@@ -559,7 +559,7 @@ def test_unrecognized_target_is_reported(text, bad):
 
 def test_recognized_fw_is_not_reported():
     from parser import unrecognized_forward
-    for t in ("link fw optv4", "link fw", "link fw nosp", "link"):
+    for t in ("link fw mychannel", "link fw", "link fw nosp", "link"):
         has, _, rest = parse_forward(t)
         assert has or unrecognized_forward(rest) is None, t
 

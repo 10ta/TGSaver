@@ -332,11 +332,11 @@ def test_link_line_points_to_x():
 def test_signature_line(monkeypatch):
     from telethon.tl.types import MessageEntityTextUrl
     monkeypatch.setattr(tweet, "SIGN_TEXT", "@欧派TV")
-    monkeypatch.setattr(tweet, "SIGN_URL", "https://t.me/optv4")
+    monkeypatch.setattr(tweet, "SIGN_URL", "https://t.me/mychannel")
     text, ents = _parse(tweet.build_html(Tweet("1", "杰克", "jack", "hi"), 4096)[0])
     assert text.endswith("原帖链接 · #jack\n\nvia @欧派TV"), "署名前要空一行"
     assert [e.url for e in ents if isinstance(e, MessageEntityTextUrl)] == \
-        ["https://x.com/jack/status/1", "https://t.me/optv4"]
+        ["https://x.com/jack/status/1", "https://t.me/mychannel"]
 
 
 def test_signature_text_only(monkeypatch):
@@ -355,7 +355,7 @@ def test_signature_absent_by_default():
 
 def test_signature_counted_in_length(monkeypatch):
     monkeypatch.setattr(tweet, "SIGN_TEXT", "@欧派TV" * 5)
-    monkeypatch.setattr(tweet, "SIGN_URL", "https://t.me/optv4")
+    monkeypatch.setattr(tweet, "SIGN_URL", "https://t.me/mychannel")
     html, cut = tweet.build_html(Tweet("1", "J", "j", "字" * 3000), 1024)
     assert cut and tweet.utf16_len(_parse(html)[0]) <= 1024
 
@@ -1494,7 +1494,7 @@ def test_batch_no_note_when_nothing_skipped():
 
 def test_batch_escapes_and_signature(monkeypatch):
     monkeypatch.setattr(tweet, "SIGN_TEXT", "@欧派TV")
-    monkeypatch.setattr(tweet, "SIGN_URL", "https://t.me/optv4")
+    monkeypatch.setattr(tweet, "SIGN_URL", "https://t.me/mychannel")
     extra, _ = tweet.plan_batch([_tw_with(1, "A<b>", "a", "1 < 2")])
     assert "&lt;b&gt;" in extra["html"] and "<script" not in extra["html"]
     assert _plain(extra["html"]).endswith("\n\nvia @欧派TV")

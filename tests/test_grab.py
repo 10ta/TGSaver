@@ -39,15 +39,15 @@ def _ids(*ns):
 # ================================================================ 数字永远是第几条
 
 @pytest.mark.parametrize("text,want", [
-    ("t.me/ym_ss_bot",             [("ym_ss_bot", None, _pos(1))]),   # 不写数字 = 第 1 条
-    ("t.me/ym_ss_bot 5",           [("ym_ss_bot", None, _pos(5))]),   # 单个数字也是第几条
-    ("t.me/ym_ss_bot 1-5",         [("ym_ss_bot", None, _pos(1, 2, 3, 4, 5))]),
-    ("t.me/ym_ss_bot 1 3 7-9",     [("ym_ss_bot", None, _pos(1, 3, 7, 8, 9))]),
-    ("t.me/ym_ss_bot 2 1",         [("ym_ss_bot", None, _pos(2, 1))]),  # 按写的顺序
-    ("t.me/ym_ss_bot 3-1",         [("ym_ss_bot", None, _pos(1, 2, 3))]),  # 区间从小到大
-    ("t.me/ym_ss_bot 1 1 2",       [("ym_ss_bot", None, _pos(1, 2))]),  # 去重
-    ("https://t.me/ym_ss_bot 2",   [("ym_ss_bot", None, _pos(2))]),
-    ("t.me/ym_ss_bot/ 2",          [("ym_ss_bot", None, _pos(2))]),
+    ("t.me/example_bot",             [("example_bot", None, _pos(1))]),   # 不写数字 = 第 1 条
+    ("t.me/example_bot 5",           [("example_bot", None, _pos(5))]),   # 单个数字也是第几条
+    ("t.me/example_bot 1-5",         [("example_bot", None, _pos(1, 2, 3, 4, 5))]),
+    ("t.me/example_bot 1 3 7-9",     [("example_bot", None, _pos(1, 3, 7, 8, 9))]),
+    ("t.me/example_bot 2 1",         [("example_bot", None, _pos(2, 1))]),  # 按写的顺序
+    ("t.me/example_bot 3-1",         [("example_bot", None, _pos(1, 2, 3))]),  # 区间从小到大
+    ("t.me/example_bot 1 1 2",       [("example_bot", None, _pos(1, 2))]),  # 去重
+    ("https://t.me/example_bot 2",   [("example_bot", None, _pos(2))]),
+    ("t.me/example_bot/ 2",          [("example_bot", None, _pos(2))]),
 ])
 def test_numbers_are_positions(text, want):
     assert _p(text) == want
@@ -167,8 +167,8 @@ def test_message_links_not_swallowed(text):
 @pytest.mark.parametrize("text,frag", [
     ("t.me/c/2703619907/124 4632-4638", "t.me/c/2703619907/124/4632-4638"),
     ("https://t.me/c/2703619907/124 4632", "https://t.me/c/2703619907/124/4632"),
-    ("@ym_ss_bot 5", "t.me/ym_ss_bot"),
-    (">ym_ss_bot 5", ".ym_ss_bot"),
+    ("@example_bot 5", "t.me/example_bot"),
+    (">example_bot 5", ".example_bot"),
     ("123456789 3", "t.me/c/123456789"),
 ])
 def test_old_syntax_gets_a_hint(text, frag):

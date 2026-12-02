@@ -124,8 +124,8 @@ def test_keyboard_labels():
     assert all(b.callback_data.startswith("pf:") for r in kb.inline_keyboard for b in r)
     kb = prefs.keyboard(prefs.Prefs(cap_via=False), None)
     assert kb.inline_keyboard[2][1].text == "⬜ via"
-    kb = prefs.keyboard(prefs.Prefs(), "@optv4")
-    assert kb.inline_keyboard[-1][0].text == "清除 fw 默认去向（@optv4）"
+    kb = prefs.keyboard(prefs.Prefs(), "@mychannel")
+    assert kb.inline_keyboard[-1][0].text == "清除 fw 默认去向（@mychannel）"
     assert kb.inline_keyboard[-1][0].style == "danger"
 
 

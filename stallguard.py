@@ -81,6 +81,9 @@ def summarize(chain: list[tuple[str, bool, str]]) -> str:
     return step + (f" → {req}" if req else "")
 
 
+CANCEL_GRACE = 10
+
+
 async def guard(coro: Awaitable[Any], timeout: float, label: str = "",
                 on_activity: Optional[Callable[[], None]] = None) -> Any:
     """运行 coro；超过 timeout 秒没有任何 touch() 就取消它并抛 Stalled。
@@ -123,6 +126,12 @@ async def guard(coro: Awaitable[Any], timeout: float, label: str = "",
                 raise Stalled(idle, where)
     except asyncio.CancelledError:
         task.cancel()
+        # 等里面收尾（杀子进程、删临时文件、存断点）再往外抛：/killall 回「已终止」时
+        # 子进程确实已经停了；停服务时收尾也赶在数据库关闭之前。最多等 CANCEL_GRACE 秒
+        try:
+            await asyncio.wait({task}, timeout=CANCEL_GRACE)
+        except BaseException:  # noqa: BLE001
+            pass
         raise
 
 

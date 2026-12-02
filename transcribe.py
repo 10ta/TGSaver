@@ -528,30 +528,37 @@ async def fetch_audio(url: str, base: Path,
     return max(found, key=lambda p: p.stat().st_size)
 
 
-async def run_whisper(audio: Path, out: Path, lang: str, start: float, end: float,
-                      on_progress: Callable[[float], None]) -> list[Cue]:
-    """在子进程里转写 [start, end) 这一段，返回已加回偏移的字幕条目。"""
+async def run_whisper(audio: Path, lang: str, start: float, end: float,
+                      on_cue: Callable[[Cue], None]) -> list[Cue]:
+    """在子进程里转写 [start, end) 这一段，返回已加回偏移的字幕条目。
+
+    转出一句就回调一句 on_cue（已加回偏移）：调用方据此显示进度、存断点。
+    子进程中途失败或被杀时，已经回调过的那些仍然有效，可以从断点接着转。
+    """
     span = max(1.0, end - start)
+    got: list[Cue] = []
 
     def line(l: str) -> None:
-        if l.startswith("P "):
-            stallguard.touch()
-            try:
-                on_progress(min(1.0, float(l[2:]) / span))
-            except ValueError:
-                pass
+        if not l.startswith("S "):
+            return
+        try:
+            s, e, text = json.loads(l[2:])
+        except (ValueError, TypeError):
+            return
+        cue = (start + float(s), start + float(e), str(text))
+        got.append(cue)
+        on_cue(cue)
 
-    cmd = [sys.executable, str(WORKER), "--audio", str(audio), "--out", str(out),
+    cmd = [sys.executable, str(WORKER), "--audio", str(audio),
            "--model", CFG.whisper_model, "--dir", str(CFG.whisper_dir),
            "--threads", str(CFG.whisper_threads), "--lang", lang,
            "--start", f"{start:.3f}", "--end", f"{end:.3f}"]
     # 硬超时：正常情况下进度一直在走；这只防子进程彻底卡死
     code, tail = await run(cmd, on_line=line, heartbeat=30,
                            timeout=600 + 6 * span)
-    if code != 0 or not out.is_file():
+    if code != 0:
         raise TranscribeError(explain_whisper(code, tail))
-    data = json.loads(out.read_text(encoding="utf-8"))
-    return shift([tuple(s) for s in data["segments"]], start)
+    return got
 
 
 def explain_whisper(code: int, tail: list[str]) -> str:

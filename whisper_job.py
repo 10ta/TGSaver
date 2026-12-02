@@ -6,14 +6,15 @@
   - 跑完进程退出，模型占的几百 MB 内存立即还给系统；
   - /killall 直接杀掉进程即可，不用在推理中途想办法打断。
 
-    whisper_job.py --audio a.webm --out segs.json --model small --dir models \\
+    whisper_job.py --audio a.webm --model small --dir models \\
                    --threads 1 --lang fr --start 750 --end 1080
     whisper_job.py --download --model small --dir models      # init.sh 预下载模型
 
 stdout 协议（一行一条）：
-    P <秒>     转写进度：已转到这一段里的第几秒
-    E <说明>   出错原因（随后以非 0 退出）
-结果写到 --out：{"segments": [[开始, 结束, 文字], ...]}，时间相对于 --start。
+    D <秒>                     解码出来的音频长度
+    S [开始, 结束, "文字"]      转出一句就吐一句（JSON），时间相对于 --start
+    E <说明>                   出错原因（随后以非 0 退出）
+结果不落文件：父进程边收边存断点，被打断（重启服务）后从最后一句接着转。
 """
 from __future__ import annotations
 
@@ -21,7 +22,6 @@ import argparse
 import json
 import os
 import sys
-import time
 
 SR = 16000
 
@@ -94,7 +94,6 @@ def load_model(name: str, root: str, threads: int):
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--audio")
-    ap.add_argument("--out")
     ap.add_argument("--model", default="small")
     ap.add_argument("--dir", required=True)
     ap.add_argument("--threads", type=int, default=1)
@@ -115,7 +114,6 @@ def main() -> int:
         say("OK", f"模型 {a.model} 已就绪（{a.dir}）")
         return 0
 
-    t0 = time.monotonic()
     audio = decode_section(a.audio, a.start, a.end)
     if audio.size == 0:
         say("E", "这一段解码出来没有声音（时间段超出了音频长度？）")
@@ -123,15 +121,9 @@ def main() -> int:
     say("D", f"{audio.size / SR:.1f}")
     model = load_model(a.model, a.dir, a.threads)
     segments, _info = model.transcribe(audio, language=a.lang, vad_filter=True)
-    out = []
     for s in segments:
-        out.append([round(s.start, 3), round(s.end, 3), s.text.strip()])
-        say("P", f"{s.end:.2f}")
-    tmp = a.out + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"segments": out, "seconds": round(time.monotonic() - t0, 1)}, f,
-                  ensure_ascii=False)
-    os.replace(tmp, a.out)
+        say("S", json.dumps([round(s.start, 3), round(s.end, 3), s.text.strip()],
+                            ensure_ascii=False))
     return 0
 
 

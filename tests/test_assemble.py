@@ -155,7 +155,7 @@ class FakeClient:
         return type("M", (), {"id": self._new()})()
 
 
-def U(*ids, key="111", name="YM 闪闪", tag="#ym_ss_bot"):
+def U(*ids, key="111", name="示例频道", tag="#example_bot"):
     """一个来源单元：来源里的一条消息或一个相册。"""
     return assemble.Unit(key=key, name=name, tag=tag, ids=list(ids))
 
@@ -166,7 +166,7 @@ async def test_compose_merges_into_one_album():
     final, note = await assemble.compose(c, -100, [U(1), U(2), U(3)])
     assert len(c.multi) == 1 and len(c.multi[0]) == 3
     first = c.multi[0][0].message
-    assert first == "YM 闪闪 :\n1 : 一\n2 : 二\n1-3 · #ym_ss_bot"
+    assert first == "示例频道 :\n1 : 一\n2 : 二\n1-3 · #example_bot"
     assert [x.message for x in c.multi[0][1:]] == ["", ""], "其余项不再带说明"
     assert note == ""
     assert sorted(c.deleted) == [1, 2, 3], "中间副本要清掉"
@@ -202,7 +202,7 @@ async def test_compose_falls_back_to_singles():
     c = FakeClient([_photo_msg(1), _photo_msg(2)], fail_multi=True)
     final, note = await assemble.compose(c, -100, [U(1), U(2)])
     assert len(c.singles) == 2 and not c.forwarded, "用媒体引用单发，不用原样转发"
-    assert c.singles[0].message.startswith("YM 闪闪"), "第一项仍带汇总说明"
+    assert c.singles[0].message.startswith("示例频道"), "第一项仍带汇总说明"
     assert len(final) == 2 and note == assemble.SPLIT_NOTE
 
 
@@ -311,8 +311,8 @@ def _setup(monkeypatch, relay_results, compose_result=([901, 902], "")):
             C.fw = (a, kw)
             return [object()]
         async def get_entity(self, x):
-            return type("E", (), {"broadcast": True, "first_name": "YM 闪闪",
-                                  "username": "ym_ss_bot"})()
+            return type("E", (), {"broadcast": True, "first_name": "示例频道",
+                                  "username": "example_bot"})()
         async def get_permissions(self, *a):
             return None
 
@@ -399,8 +399,8 @@ async def test_batch_with_fw_delivers_then_forwards(qdb, monkeypatch):
     _, _, C = _setup(monkeypatch, {L1: [11], L2: [12]})
     r = _runner()
     link = f"{L1} {L2}"
-    tid = await qdb.add_task(42, link, 9, 5, forward_to="@optv4")
-    await r._run(taskqueue.Job(tid, 42, link, 9, 5, forward_to="@optv4"), "slow")
+    tid = await qdb.add_task(42, link, 9, 5, forward_to="@mychannel")
+    await r._run(taskqueue.Job(tid, 42, link, 9, 5, forward_to="@mychannel"), "slow")
     assert r.bot.calls == [("copies", [901, 902])], "本人那份照常"
     args, kw = C.fw
     assert list(args[1]) == [901, 902] and kw["drop_author"] is True
@@ -423,9 +423,9 @@ def _no_sign(monkeypatch):
 def test_caption_same_source_one_quote():
     """同一来源合并成一个引用块，逐条列出。"""
     h, fits = assemble.build_caption(
-        [("YM 闪闪", "#ym_ss_bot", 1, 4, [("1", "第一条"), ("2-4", "相册那条")])], 1024)
+        [("示例频道", "#example_bot", 1, 4, [("1", "第一条"), ("2-4", "相册那条")])], 1024)
     assert fits
-    assert _plain(h) == "YM 闪闪 :\n1 : 第一条\n2-4 : 相册那条\n1-4 · #ym_ss_bot"
+    assert _plain(h) == "示例频道 :\n1 : 第一条\n2-4 : 相册那条\n1-4 · #example_bot"
     assert h.count("<blockquote>") == 1
 
 
@@ -453,10 +453,10 @@ def test_caption_no_tag_without_username():
 def test_caption_signature(monkeypatch):
     import tweet
     monkeypatch.setattr(tweet, "SIGN_TEXT", "@欧派TV")
-    monkeypatch.setattr(tweet, "SIGN_URL", "https://t.me/optv4")
+    monkeypatch.setattr(tweet, "SIGN_URL", "https://t.me/mychannel")
     h, _ = assemble.build_caption([("A", "#a_bot", 1, 1, [("1", "x")])], 1024)
     assert _plain(h).endswith("1 · #a_bot\n\nvia @欧派TV")
-    assert 'href="https://t.me/optv4"' in h
+    assert 'href="https://t.me/mychannel"' in h
 
 
 def test_caption_escapes():
@@ -499,7 +499,7 @@ async def test_compose_source_album_counts_as_one_entry():
                     _photo_msg(3), _photo_msg(4)])
     await assemble.compose(c, -100, [U(1), U(2, 3, 4)])
     assert c.multi[0][0].message == \
-        "YM 闪闪 :\n1 : 单图\n2-4 : 相册说明\n1-4 · #ym_ss_bot"
+        "示例频道 :\n1 : 单图\n2-4 : 相册说明\n1-4 · #example_bot"
 
 
 @pytest.mark.asyncio
@@ -520,8 +520,8 @@ async def test_compose_numbers_restart_per_album():
         c.msgs[i].message = cap
     await assemble.compose(c, -100, [U(1), U(2), U(3), U(4)])
     assert len(c.multi) == 2
-    assert c.multi[0][0].message.startswith("YM 闪闪 :\n1 : 图\n2 : 图2")
-    assert c.multi[1][0].message.startswith("YM 闪闪 :\n1 : 文件甲\n2 : 文件乙")
+    assert c.multi[0][0].message.startswith("示例频道 :\n1 : 图\n2 : 图2")
+    assert c.multi[1][0].message.startswith("示例频道 :\n1 : 文件甲\n2 : 文件乙")
 
 
 @pytest.mark.asyncio
@@ -560,8 +560,8 @@ async def test_grab_units_names_and_tags():
     class C:
         async def get_entity(self, peer):
             if peer == 111:
-                return T.User(id=111, first_name="YM", last_name="闪闪",
-                              username="ym_ss_bot", bot=True)
+                return T.User(id=111, first_name="示例频道", last_name=None,
+                              username="example_bot", bot=True)
             raise ValueError("不认识")
 
     links = ["tgsaver://p/111/5", "tgsaver://p/111/9", "tgsaver://p/222/3",
@@ -569,8 +569,8 @@ async def test_grab_units_names_and_tags():
     done = {links[0]: [11], links[1]: [12, 13], links[2]: [14], links[3]: []}
     units = await taskqueue.Runner._grab_units(C(), links, done)
     assert [(u.key, u.name, u.tag, u.ids) for u in units] == [
-        ("111", "YM 闪闪", "#ym_ss_bot", [11]),
-        ("111", "YM 闪闪", "#ym_ss_bot", [12, 13]),
+        ("111", "示例频道", "#example_bot", [11]),
+        ("111", "示例频道", "#example_bot", [12, 13]),
         ("222", "222", "", [14]),      # 查不到：用 id 当名称，不带标签
     ], "取不到的那条不进组装"
 

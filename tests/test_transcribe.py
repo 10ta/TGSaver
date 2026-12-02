@@ -444,29 +444,30 @@ async def test_fetch_audio_progress(monkeypatch, tmp_path):
 
 
 async def test_run_whisper_adds_offset(monkeypatch, tmp_path):
-    out = tmp_path / "a1_tr.segs.json"
     object.__setattr__(CFG, "whisper_model", "base")
 
     def make(cmd):
         assert cmd[cmd.index("--start") + 1] == "750.000"
         assert cmd[cmd.index("--end") + 1] == "1080.000"
         assert cmd[cmd.index("--model") + 1] == "base"
-        out.write_text(json.dumps({"segments": [[0.0, 2.5, "Bonjour"], [3.0, 4.0, "à tous"]]}))
-        return FakeProc(["D 330.0", "P 165.00", "P 330.00"])
+        return FakeProc(["D 330.0", 'S [0.0, 2.5, "Bonjour"]', "garbage",
+                         'S [3.0, 4.0, "à tous"]'])
 
     fake_spawn(monkeypatch, make)
-    prog = []
-    cues = await tr.run_whisper(tmp_path / "a.webm", out, "fr", 750, 1080, prog.append)
-    assert cues == [(750.0, 752.5, "Bonjour"), (753.0, 754.0, "à tous")]
-    assert prog == [0.5, 1.0]
+    seen = []
+    cues = await tr.run_whisper(tmp_path / "a.webm", "fr", 750, 1080, seen.append)
+    assert cues == seen == [(750.0, 752.5, "Bonjour"), (753.0, 754.0, "à tous")]
     srt = tr.to_srt(cues)
     assert srt.startswith("1\n00:12:30,000 --> 00:12:32,500\nBonjour"), "时间轴和原视频对得上"
 
 
-async def test_run_whisper_failure(monkeypatch, tmp_path):
-    fake_spawn(monkeypatch, lambda cmd: FakeProc(["E MemoryError: x"], code=1))
+async def test_run_whisper_failure_keeps_what_was_streamed(monkeypatch, tmp_path):
+    fake_spawn(monkeypatch, lambda cmd: FakeProc(
+        ['S [0, 1, "a"]', "E MemoryError: x"], code=1))
+    seen = []
     with pytest.raises(tr.TranscribeError, match="MemoryError"):
-        await tr.run_whisper(tmp_path / "a", tmp_path / "o.json", "fr", 0, 10, lambda f: None)
+        await tr.run_whisper(tmp_path / "a", "fr", 10, 20, seen.append)
+    assert seen == [(10.0, 11.0, "a")], "出错前转出来的仍然交给了调用方，可以存断点"
 
 
 def test_cleanup(tmp_path):
@@ -649,10 +650,10 @@ async def test_step2_whisper(runner, monkeypatch, tmp_path):
         f.write_bytes(b"x")
         return f
 
-    async def run_whisper(audio, out, lang, lo, hi, on_progress):
+    async def run_whisper(audio, lang, lo, hi, on_cue):
         assert (lang, lo, hi) == ("fr", 750, 1080)
         assert audio.is_file()
-        on_progress(1.0)
+        on_cue((750.0, 752.0, "Bonjour"))
         return [(750.0, 752.0, "Bonjour")]
 
     monkeypatch.setattr(tr, "fetch_audio", fetch_audio)
@@ -663,7 +664,84 @@ async def test_step2_whisper(runner, monkeypatch, tmp_path):
     assert body == "1\n00:12:30,000 --> 00:12:32,000\nBonjour\n"
     assert "Whisper base" in cap and "音频 5:30" in cap
     assert runner.db[5]["state"] == "done" and runner.db[5]["tmp_path"] is None
+    assert "cues" not in json.loads(runner.db[5]["extra"]), "发完就清掉断点"
     assert not list(tmp_path.iterdir()), "音频转完即删"
+
+
+def _resumable_job():
+    job = tr_job()
+    job.extra.update(title="T", site="youtube", duration=600, lo=0, hi=600, subs_done=True)
+    job.lane = "tr"
+    return job
+
+
+async def _fake_audio(url, base, on_progress):
+    f = Path(f"{base}.webm")
+    f.write_bytes(b"x")
+    return f
+
+
+async def test_step2_checkpoint_saved_when_interrupted(runner, monkeypatch, tmp_path):
+    """重启服务（取消）时，已经转出来的句子要存进库里。"""
+    job = _resumable_job()
+
+    async def run_whisper(audio, lang, lo, hi, on_cue):
+        on_cue((0.0, 2.0, "un"))
+        on_cue((2.0, 4.0, "deux"))
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(tr, "fetch_audio", _fake_audio)
+    monkeypatch.setattr(tr, "run_whisper", run_whisper)
+    t = asyncio.create_task(runner._run_tr(job, "tr"))
+    await asyncio.sleep(0.02)
+    t.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t
+    saved = json.loads(runner.db[5]["extra"])
+    assert saved["cues"] == [[0.0, 2.0, "un"], [2.0, 4.0, "deux"]]
+    assert not list(tmp_path.iterdir())
+
+
+async def test_step2_checkpoint_saved_periodically(runner, monkeypatch):
+    """进程被直接杀掉（来不及收尾）时，靠定期存的断点。"""
+    job = _resumable_job()
+    monkeypatch.setattr(Runner, "TR_CHECKPOINT", 0)
+    seen_mid = []
+
+    async def run_whisper(audio, lang, lo, hi, on_cue):
+        on_cue((0.0, 2.0, "un"))
+        await asyncio.sleep(0.01)
+        seen_mid.append(json.loads(runner.db[5]["extra"])["cues"])
+        return []
+
+    monkeypatch.setattr(tr, "fetch_audio", _fake_audio)
+    monkeypatch.setattr(tr, "run_whisper", run_whisper)
+    await runner._run_tr(job, "tr")
+    assert seen_mid == [[[0.0, 2.0, "un"]]]
+
+
+async def test_step2_resumes_from_checkpoint(runner, monkeypatch):
+    """重启后从最后一句的开头接着转，前面的不重转；进度条也从断点开始。"""
+    job = _resumable_job()
+    job.extra.update(cues=[[0.0, 2.0, "un"], [2.0, 4.0, "deux"], [4.0, 5.0, "tr"]], secs=30)
+    calls = []
+
+    async def run_whisper(audio, lang, lo, hi, on_cue):
+        calls.append((lo, hi))
+        for c in [(4.0, 6.0, "trois"), (6.0, 600.0, "fin")]:
+            on_cue(c)
+        return []
+
+    monkeypatch.setattr(tr, "fetch_audio", _fake_audio)
+    monkeypatch.setattr(tr, "run_whisper", run_whisper)
+    await runner._run_tr(job, "tr")
+    assert calls == [(4.0, 600)], "从被打断的那一句（4.0）开始，不是从 0"
+    await asyncio.sleep(0)
+    assert any("从 0:04 接着转" in t and " 1%" in t for t in runner.said), "进度从断点算起"
+    (_, _, body, cap), = runner.bot.docs
+    assert [l for l in body.splitlines() if l and not l[0].isdigit()] == \
+        ["un", "deux", "trois", "fin"], "半截的那句被重转的替换掉，不重复"
+    assert "用时 0:30" in cap, "用时累计上次的"
 
 
 async def test_step2_disk_check(runner, monkeypatch):
@@ -944,3 +1022,61 @@ def test_decode_section_is_sample_accurate(tmp_path):
     assert abs(_freq(a[-8000:]) - 490) < 5
     assert whisper_job.decode_section(str(f)).size == 40 * 16000
     assert whisper_job.decode_section(str(f), 35, 80).size == pytest.approx(5 * 16000, abs=200)
+
+
+# ================================================================ 交接后的登记（/killall 看得到）
+
+async def test_handoff_keeps_job_active(monkeypatch):
+    """慢通道把任务交给转写队列后，转写 worker 的登记不能被慢通道的收尾撤掉。
+
+    线上：转写中发 /killall 回「当前没有进行中或排队中的任务」。接手的 worker
+    在交出方收尾之前就开跑了，交出方 finally 里一律撤登记，把它撤没了。
+    """
+    r = Runner.__new__(Runner)
+    r.fast, r.slow = asyncio.Queue(), asyncio.Queue()
+    r._tasks, r._active, r._started = [], {}, 0
+    gate = asyncio.Event()
+
+    async def run(job, lane):
+        if lane == "slow":
+            job.lane = "tr"
+            await r._trq().put(job)
+            # 和真实路径一样：交出去之后，交出方还要经过几次调度才收尾
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            return
+        await gate.wait()
+
+    monkeypatch.setattr(r, "_run", run, raising=False)
+    r._spawn()
+    try:
+        await r.slow.put(tr_job())
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert r.stats()["active"] == 1, "转写进行中，/killall 必须看得到它"
+        gate.set()
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert r.stats()["active"] == 0, "跑完了才撤登记"
+    finally:
+        await r.stop()
+
+
+async def test_guard_waits_for_inner_cleanup():
+    """被取消时等里面收尾：/killall 回复时子进程已经停了，停服务时断点赶在关库之前存好。"""
+    import stallguard
+    cleaned = []
+
+    async def work():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0.02)       # 收尾要花点时间（杀进程、存库）
+            cleaned.append(1)
+
+    t = asyncio.create_task(stallguard.guard(work(), 300))
+    await asyncio.sleep(0.01)
+    t.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t
+    assert cleaned == [1]

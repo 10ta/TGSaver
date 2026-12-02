@@ -110,6 +110,9 @@ class Job:
     last_edit: float = field(default=0.0)
     last_text: str = ""
     floods: int = 0                # 这个任务被限流过几次（只在进程内计）
+    # 当前是哪一次运行在登记 _active。任务会在通道间交接（快→慢、慢→转写），
+    # 接手的 worker 可能在交出方收尾之前就开跑了，收尾时只能撤自己那一次的登记
+    run_token: Any = field(default=None, repr=False, compare=False)
 
     @property
     def relayed(self) -> bool:
@@ -336,6 +339,8 @@ class Runner:
                 job = await q.get()
             except asyncio.CancelledError:
                 return
+            token = object()
+            job.run_token = token
             self._active[job.task_id] = job
             try:
                 await self._run(job, lane)
@@ -345,7 +350,10 @@ class Runner:
             except Exception:  # noqa: BLE001
                 log.exception("worker 未捕获异常 task=%s", job.task_id)
             finally:
-                self._active.pop(job.task_id, None)
+                # 交给了别的通道、那边已经重新登记的，不能撤掉 —— 以前这里
+                # 一律撤，交接后的任务从 _active 里消失，/killall 以为没有任务在跑
+                if job.run_token is token:
+                    self._active.pop(job.task_id, None)
                 q.task_done()
 
     async def _run(self, job: Job, lane: str) -> None:
@@ -474,6 +482,10 @@ class Runner:
             raise transcribe.TranscribeError(why)
         CFG.tmp_dir.mkdir(parents=True, exist_ok=True)
         base = self._tr_base(job)
+        log.info("task=%s tr 开始：%s · %s · %s · 方式 %s", job.task_id, x["url"], x["lang"],
+                 "整段" if x["start"] is None
+                 else f"{transcribe.fmt_clock(x['start'])}-{transcribe.fmt_clock(x['end'])}",
+                 x["mode"])
         try:
             await self._say(job, "正在获取视频信息…")
             info, info_path = await transcribe.fetch_info(x["url"], base)
@@ -483,8 +495,12 @@ class Runner:
             x.update(title=info.get("title") or info.get("id") or "video",
                      site=(info.get("extractor_key") or "video").lower(),
                      duration=info.get("duration"), lo=lo, hi=hi)
+            log.info("task=%s 《%s》时长 %s，要处理 %s", job.task_id, x["title"],
+                     transcribe.fmt_clock(x["duration"] or 0), transcribe.fmt_clock(hi - lo))
             if x["mode"] != "whisper" and not x.get("subs_done"):
                 pick = transcribe.pick_subs(info, x["lang"])
+                log.info("task=%s 平台字幕：%s", job.task_id,
+                         f"{pick[0]}（{'自动' if pick[1] else '人工'}）" if pick else "没有可用的")
                 if pick:
                     await self._say(job, "正在取平台字幕…")
                     await self._tr_platform(job, info_path, *pick)
@@ -503,6 +519,7 @@ class Runner:
             return
 
         job.lane = "tr"
+        log.info("task=%s 移交转写队列", job.task_id)
         await db.update_task(job.task_id, lane="tr", state="pending")
         ahead = self._trq().qsize() + sum(
             1 for j in self._active.values() if j.lane == "tr" and j is not job)
@@ -538,8 +555,15 @@ class Runner:
                 if x.get("start") is not None else "")
         return f"{span}\n{html.escape(x.get('title') or '')}"
 
+    TR_CHECKPOINT = 15      # 转写断点最多隔这么多秒存一次
+
     async def _tr_whisper(self, job: Job) -> None:
-        """第二步（转写队列，一次一个）：只下音频，子进程里 Whisper 转写，发 srt。"""
+        """第二步（转写队列，一次一个）：只下音频，子进程里 Whisper 转写，发 srt。
+
+        断点续转：转出来的句子边转边存进 tasks.extra（最多隔 TR_CHECKPOINT 秒一次，
+        被取消时再存一次）。重启服务、重试时重新下音频，从最后一句的开头接着转 ——
+        那一句可能只转了一半，重转一遍接缝最干净。
+        """
         x = job.extra
         why = transcribe.unavailable()
         if why:
@@ -555,8 +579,29 @@ class Runner:
                 f"磁盘空间不足：音频约需 {streamer.human_size(need)}，"
                 f"{CFG.tmp_dir} 只剩 {streamer.human_size(free)}。")
 
+        done = [tuple(c) for c in x.get("cues") or []]
+        start = done.pop()[0] if done else lo
+        secs = float(x.get("secs") or 0)
+        t0: Optional[float] = None
+        saving: list[asyncio.Task] = []
+        last_save = time.monotonic()
+
+        def snapshot() -> str:
+            spent = secs + (time.monotonic() - t0 if t0 else 0)
+            return json.dumps({**x, "cues": [list(c) for c in done], "secs": round(spent, 1)},
+                              ensure_ascii=False)
+
         base = self._tr_base(job)
         phase = f"转写中（Whisper {model}）"
+
+        def on_cue(c) -> None:
+            nonlocal last_save
+            done.append(c)
+            self._tr_progress(job, phase, (c[1] - lo) / max(1, hi - lo))
+            if time.monotonic() - last_save >= self.TR_CHECKPOINT:
+                last_save = time.monotonic()
+                saving.append(self._keep(db.update_task(job.task_id, extra=snapshot())))
+
         try:
             await self._say(job, "正在下载音频…")
             audio = await transcribe.fetch_audio(
@@ -565,25 +610,38 @@ class Runner:
                     job, "正在下载音频", d / t if t else 0,
                     f"{streamer.human_size(d)}/{streamer.human_size(t)}" if t else ""))
             await db.update_task(job.task_id, tmp_path=str(audio))
+            log.info("task=%s 音频 %s（%s），Whisper %s 从 %s 转到 %s%s", job.task_id,
+                     audio.suffix, streamer.human_size(audio.stat().st_size), model,
+                     transcribe.fmt_clock(start), transcribe.fmt_clock(hi),
+                     f"（断点续转，已有 {len(done)} 句）" if done else "")
             job.last_edit = 0.0
-            await self._say(job, phase + "…")
+            if start > lo:
+                self._tr_progress(job, f"{phase}，从 {transcribe.fmt_clock(start)} 接着转",
+                                  (start - lo) / max(1, hi - lo))
+            else:
+                await self._say(job, phase + "…")
             t0 = time.monotonic()
-            cues = await transcribe.run_whisper(
-                audio, base.with_name(base.name + ".segs.json"), x["lang"], lo, hi,
-                lambda f: self._tr_progress(job, phase, f))
-            took = time.monotonic() - t0
+            await transcribe.run_whisper(audio, x["lang"], start, hi, on_cue)
         finally:
             transcribe.cleanup(base)
-            await db.update_task(job.task_id, tmp_path=None)
+            if saving:
+                await asyncio.gather(*saving, return_exceptions=True)
+            x.update(json.loads(snapshot()))
+            secs = x["secs"]
+            await db.update_task(job.task_id, tmp_path=None, extra=json.dumps(x, ensure_ascii=False))
 
+        cues = [tuple(c) for c in x["cues"]]
         if not cues:
             raise transcribe.TranscribeError("Whisper 没有识别出任何语音（这一段像是没有人声）。")
-        log.info("task=%s Whisper %s 转写 %ss 音频用时 %.0fs", job.task_id, model, hi - lo, took)
+        log.info("task=%s Whisper %s 转写 %ss 音频用时 %.0fs", job.task_id, model, hi - lo, secs)
         name = f"{transcribe.file_stem(x['title'], x['start'], hi)}.whisper-{model}.srt"
         await self._tr_send(
             job, name, transcribe.to_srt(cues),
             f"🎧 Whisper {model} · {x['lang']} · 音频 {transcribe.fmt_clock(hi - lo)}"
-            f" · 用时 {transcribe.fmt_clock(took)}" + self._tr_where(x))
+            f" · 用时 {transcribe.fmt_clock(secs)}" + self._tr_where(x))
+        # 发出去了，断点用不着了，别让几百句字幕一直躺在库里
+        x.pop("cues", None)
+        await db.update_task(job.task_id, extra=json.dumps(x, ensure_ascii=False))
         await self._tr_done(job)
 
     def _tr_progress(self, job: Job, phase: str, frac: float, detail: str = "") -> None:
@@ -1085,6 +1143,7 @@ class Runner:
             await self._drop_status(job)
 
     async def _fail(self, job: Job, reason: str) -> None:
+        log.warning("task=%s 失败：%s", job.task_id, reason[:300])
         await db.update_task(job.task_id, state="failed", error=reason[:500])
         await self._say(job, f"❌ {reason}")
 

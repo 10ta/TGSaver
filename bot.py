@@ -774,8 +774,8 @@ async def _warn_fw(m: Message, fw_bad: str) -> None:
     await m.reply(
         f"fw 后面的 <code>{html.escape(fw_bad)}</code> 不像转发去向，"
         f"这次不转发。\n"
-        f"去向可以写 <code>optv4</code>、<code>@optv4</code>、"
-        f"<code>t.me/optv4</code> 或数字 id。")
+        f"去向可以写 <code>mychannel</code>、<code>@mychannel</code>、"
+        f"<code>t.me/mychannel</code> 或数字 id。")
 
 
 async def do_transcribe(m: Message, req: "transcribe.TrRequest",
