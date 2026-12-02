@@ -1,0 +1,8 @@
+# 转写功能（tr）的可选依赖。init.sh 问过、你选了装才会装，核心的 requirements.txt 不受影响。
+# yt-dlp：[default] 带上 yt-dlp-ejs（解 YouTube 的 JS 校验要用）；update.sh 每次都会 -U 升级它
+yt-dlp[default]
+# JavaScript 运行时。新版 yt-dlp 不配 JS 运行时就下不了 YouTube；
+# PyPI 上的 deno 包自带二进制，装进 venv，不用另外装系统包
+deno>=2
+# CPU 推理（ctranslate2，int8），音频解码用它带的 PyAV，不需要系统 ffmpeg
+faster-whisper>=1.1

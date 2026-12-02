@@ -170,6 +170,63 @@ chmod +x "$APP_DIR"/*.sh 2>/dev/null || true
 ok "属主 $APP_USER，.env 与数据库 600"
 
 # ------------------------------------------------------------
+# 7b. 转写功能（tr：视频链接 → 字幕文件，可选）
+#     只问一次，答案记在 .env 的 TRANSCRIBE（1 装 / 0 不装），以后不再问。
+#     想改主意：把 .env 里那一行清空（TRANSCRIBE=），再跑一次本脚本。
+#     不需要 ffmpeg：音频整段下载、只解码需要的那一段（理由见 transcribe.py 开头）
+# ------------------------------------------------------------
+step "转写功能（可选）"
+env_get() { grep -E "^$1=" .env 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '[:space:]' || true; }
+env_set() {
+  if grep -qE "^$1=" .env; then sed -i "s|^$1=.*|$1=$2|" .env
+  else printf '%s=%s\n' "$1" "$2" >> .env; fi
+}
+TR=$(env_get TRANSCRIBE)
+if [ -z "$TR" ]; then
+  if [ -t 0 ]; then
+    printf "  给 bot 发 YouTube 链接加 tr，回一份带时间轴的字幕（平台字幕 + Whisper 转写）。\n"
+    printf "  %s装之前要知道：%s\n" "$YEL" "$RST"
+    printf "    · CPU：转写期间占满分给它的核心（默认一半），几分钟到几十分钟，同机服务会变慢\n"
+    printf "    · 磁盘：venv 多约 500 MB（yt-dlp、faster-whisper、deno），模型 base 约 150 MB、small 约 500 MB\n"
+    printf "    · 内存：转写时子进程多占几百 MB，转完立即释放\n"
+    printf "    · YouTube 常拦机房 IP，可能要在 .env 里设 YTDLP_PROXY 走代理\n"
+    read -r -p "  要装转写功能吗？[y/N] " ans || ans=""
+    case "${ans// }" in [yY]|[yY][eE][sS]) TR=1 ;; *) TR=0 ;; esac
+    env_set TRANSCRIBE "$TR"
+    ok "已记下（.env 里 TRANSCRIBE=$TR）"
+    if [ "$TR" = "1" ] && [ -z "$(env_get YTDLP_PROXY)" ]; then
+      read -r -p "  yt-dlp 走的代理（如 socks5://127.0.0.1:7050，留空 = 直连）：" px || px=""
+      px=${px// }
+      if [ -n "$px" ]; then env_set YTDLP_PROXY "$px"; ok "YTDLP_PROXY=$px"; fi
+    fi
+  else
+    warn "还没决定装不装转写功能。在终端里运行 $APP_DIR/init.sh 会问你"
+  fi
+fi
+if [ "$TR" = "1" ]; then
+  ./venv/bin/pip install -q -r requirements-transcribe.txt
+  ./venv/bin/deno --version >/dev/null 2>&1 || die "deno 没装上（venv/bin/deno），yt-dlp 解不开 YouTube 的校验"
+  ok "yt-dlp $(./venv/bin/python -m yt_dlp --version)、faster-whisper、deno 已装"
+  # 默认模型按内存定：总内存不到 3 GB 用 base（small 转写时要占 1 GB 上下）
+  WM=$(env_get WHISPER_MODEL)
+  if [ -z "$WM" ]; then
+    MEM_KB=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+    if [ "${MEM_KB:-0}" -lt 3145728 ]; then WM=base; else WM=small; fi
+    env_set WHISPER_MODEL "$WM"
+    ok "WHISPER_MODEL=$WM（按内存 $((MEM_KB / 1024)) MB 选的，可在 .env 里改）"
+  fi
+  WD=$(env_get WHISPER_DIR); WD=${WD:-$APP_DIR/models}
+  mkdir -p "$WD"; chown "$APP_USER:$APP_USER" "$WD"
+  chown -R "$APP_USER:$APP_USER" "$APP_DIR"
+  # 以服务用户身份预下载，属主才对；HOME 指到代码目录，缓存落在 .cache/（已被 .gitignore 挡掉）
+  sudo -u "$APP_USER" env HOME="$APP_DIR" ./venv/bin/python whisper_job.py --download \
+       --model "$WM" --dir "$WD" | sed 's/^OK /  ✓ /' \
+    || die "Whisper 模型 $WM 下载失败（要能连上 huggingface.co）"
+elif [ "$TR" = "0" ]; then
+  skip "不装（.env 里 TRANSCRIBE=0）"
+fi
+
+# ------------------------------------------------------------
 # 8. systemd
 # ------------------------------------------------------------
 step "systemd"
@@ -276,4 +333,5 @@ fi
 #     -> 临时目录改为 systemd 管理的 /var/cache/tgsaver（CacheDirectory）
 #  8. .env / 数据库权限过宽                    -> 统一 chmod 600
 #  9. 把 bot token 填进 login.py 的手机号提示  -> 启动前明确提示
+# 10. yt-dlp 解不开 YouTube（新版要求 JS 运行时） -> 转写功能随 pip 装 deno
 # ============================================================

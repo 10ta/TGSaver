@@ -2,6 +2,9 @@
 
   快通道  可直接 forward 的消息。服务端引用，毫秒级，并发 4，永不积压。
   慢通道  受保护内容，需要搬字节。并发 2，其中落盘路径再受磁盘信号量限制。
+  转写    tr 的 Whisper 那一步。只有 1 个 worker（转写名额 = 1），一次只转一个；
+          单独成队，长时间的转写不占慢通道的 worker。tr 的第一步（取信息、
+          平台字幕，几秒钟）走慢通道。
 
 任务先统一进快通道做一次轻量探测（定位消息 + 判断是否受保护）。
 不受保护的当场完成；受保护的改写 lane 后移交慢通道。这样一条大文件
@@ -10,8 +13,10 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import logging
+import shutil
 import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -35,6 +40,7 @@ import sender
 import stallguard
 import streamer
 import rich
+import transcribe
 import tweet
 from config import CFG
 from parser import MsgRef, ParseError, batch_links, parse_link
@@ -44,7 +50,9 @@ log = logging.getLogger("queue")
 
 # 这些错误是确定性的，重试没有意义
 FATAL = (fetcher.FetchError, ParseError, NoSession, streamer.TransferError,
-         tweet.TweetError, forward.ForwardError)
+         tweet.TweetError, forward.ForwardError, transcribe.TranscribeError)
+
+TR_CONCURRENCY = 1      # 转写名额：同一时刻只转一个，CPU 和内存都扛不住两个
 
 # 投递阶段的确定性错误：bot 不在频道里、被踢、频道不存在等。
 # 这类错误重试 3 次只会把已经搬完的大文件重传 3 遍，必须当场判死。
@@ -126,6 +134,8 @@ class Runner:
             self._tasks.append(asyncio.create_task(self._worker(self.fast, "fast", i)))
         for i in range(CFG.slow_concurrency):
             self._tasks.append(asyncio.create_task(self._worker(self.slow, "slow", i)))
+        for i in range(TR_CONCURRENCY):
+            self._tasks.append(asyncio.create_task(self._worker(self._trq(), "tr", i)))
 
     async def start(self) -> None:
         self._spawn()
@@ -153,7 +163,7 @@ class Runner:
                 forward_to=r["forward_to"],
             )
             job.lane = r["lane"] or "fast"
-            (self.slow if job.lane == "slow" else self.fast).put_nowait(job)
+            self._queue(job.lane).put_nowait(job)
         if rows:
             n_relayed = sum(1 for r in rows if r["state"] == "relayed")
             log.info("恢复 %d 个未完成任务（其中 %d 个已搬运完，只需重投递）",
@@ -161,7 +171,16 @@ class Runner:
 
     # ------------------------------------------------------------ 后台任务
 
-    # 测试里会用 Runner.__new__ 跳过 __init__，所以这两个容器按需创建
+    # 测试里会用 Runner.__new__ 跳过 __init__，所以这几个容器按需创建
+
+    def _trq(self) -> asyncio.Queue:
+        """转写队列（tr 的 Whisper 那一步）。"""
+        if "_tr_q" not in self.__dict__:
+            self._tr_q: asyncio.Queue[Job] = asyncio.Queue()
+        return self._tr_q
+
+    def _queue(self, lane: str) -> asyncio.Queue:
+        return {"slow": self.slow, "tr": self._trq()}.get(lane, self.fast)
 
     def _waiting(self) -> dict[int, tuple[asyncio.Task, Job, str]]:
         """等待重试 / 限流结束的任务：task_id -> (定时器, 任务, 通道)。"""
@@ -190,7 +209,7 @@ class Runner:
                 await asyncio.sleep(delay)
             finally:
                 waiting.pop(job.task_id, None)
-            await (self.slow if lane == "slow" else self.fast).put(job)
+            await self._queue(lane).put(job)
 
         waiting[job.task_id] = (self._keep(later()), job, lane)
 
@@ -214,7 +233,7 @@ class Runner:
         # 1. 抽干队列，把别人的挑出来留着
         queued = 0
         spared: list[Job] = []
-        for q in (self.fast, self.slow):
+        for q in (self.fast, self.slow, self._trq()):
             while not q.empty():
                 try:
                     j = q.get_nowait()
@@ -251,7 +270,7 @@ class Runner:
         self._spawn()
         for job in survivors + spared:
             await db.update_task(job.task_id, state="pending")
-            await (self.slow if job.lane == "slow" else self.fast).put(job)
+            await self._queue(job.lane).put(job)
 
         if survivors or spared:
             log.info("killall：%d 个他人任务已放回队列继续", 
@@ -265,11 +284,21 @@ class Runner:
     # ------------------------------------------------------------ 提交
 
     async def submit(self, owner_id: int, link: str, chat_id: int,
-                     msg_id: int, forward_to: Optional[str] = None) -> int:
+                     msg_id: int, forward_to: Optional[str] = None,
+                     extra: Optional[dict] = None) -> int:
         task_id = await db.add_task(owner_id, link, chat_id, msg_id,
                                     forward_to=forward_to)
         job = Job(task_id, owner_id, link, chat_id, msg_id,
-                  forward_to=forward_to)
+                  forward_to=forward_to, extra=extra)
+
+        # 转写：参数跟着任务落库，第一步（取信息、平台字幕）走慢通道
+        if (extra or {}).get("kind") == "tr":
+            job.lane = "slow"
+            await db.update_task(task_id, lane="slow", extra=json.dumps(extra))
+            job.status_msg_id = await self._say(job, "已收到，正在处理…")
+            await db.update_task(task_id, status_msg_id=job.status_msg_id)
+            await self.slow.put(job)
+            return task_id
 
         # 推文走 URL 直发时通常不到一秒就完成，先发一条「已排队」再删掉
         # 反而让结果出现得更慢。只有回退到中转时才显示进度。
@@ -293,6 +322,7 @@ class Runner:
         return {
             "fast": self.fast.qsize(),
             "slow": self.slow.qsize(),
+            "tr": self._trq().qsize(),
             "active": len(self._active),
             "waiting": len(self._waiting()),
             "uptime": int(time.time() - self._started),
@@ -350,7 +380,9 @@ class Runner:
             await self._retry_or_fail(job, lane, e)
 
     async def _dispatch(self, job: Job, lane: str) -> None:
-        if not tweet.is_tweet(job.link) and len(batch_links(job.link)) > 1:
+        if (job.extra or {}).get("kind") == "tr":
+            await self._run_tr(job, lane)
+        elif not tweet.is_tweet(job.link) and len(batch_links(job.link)) > 1:
             await self._run_grab_batch(job)
         elif tweet.is_tweet(job.link):
             await self._run_tweet(job, lane)
@@ -416,6 +448,183 @@ class Runner:
         if need_disk and streamer.disk_busy():
             await self._say(job, "等待磁盘空闲…")
         await body()
+
+    # ------------------------------------------------------------ 转写（tr）
+
+    @staticmethod
+    def _tr_base(job: Job):
+        """这个任务的临时文件前缀。a<任务号>_ 开头，启动时和 /killall 会清掉。"""
+        return CFG.tmp_dir / f"a{job.task_id}_tr"
+
+    async def _run_tr(self, job: Job, lane: str) -> None:
+        if lane == "tr":
+            await self._tr_whisper(job)
+        else:
+            await self._tr_subs(job)
+
+    async def _tr_subs(self, job: Job) -> None:
+        """第一步（慢通道，几秒）：取视频信息、核对时长；有平台字幕先发。
+
+        需要 Whisper 的，做完这步移交转写队列。平台字幕发过就记进库里，
+        重启后续跑不会再发一遍。
+        """
+        x = job.extra
+        why = transcribe.unavailable(need_whisper=x["mode"] != "subs")
+        if why:
+            raise transcribe.TranscribeError(why)
+        CFG.tmp_dir.mkdir(parents=True, exist_ok=True)
+        base = self._tr_base(job)
+        try:
+            await self._say(job, "正在获取视频信息…")
+            info, info_path = await transcribe.fetch_info(x["url"], base)
+            transcribe.check_live(info)
+            lo, hi = transcribe.check_length(info.get("duration"), x["start"], x["end"],
+                                             CFG.transcribe_max_minutes)
+            x.update(title=info.get("title") or info.get("id") or "video",
+                     site=(info.get("extractor_key") or "video").lower(),
+                     duration=info.get("duration"), lo=lo, hi=hi)
+            if x["mode"] != "whisper" and not x.get("subs_done"):
+                pick = transcribe.pick_subs(info, x["lang"])
+                if pick:
+                    await self._say(job, "正在取平台字幕…")
+                    await self._tr_platform(job, info_path, *pick)
+                x["subs_done"] = True
+            await db.update_task(job.task_id, extra=json.dumps(x))
+        finally:
+            transcribe.cleanup(base)
+
+        lang = x["lang"]
+        if x["mode"] == "subs":
+            if not x.get("subs_found"):
+                raise transcribe.TranscribeError(
+                    f"这个视频没有 {lang} 平台字幕（原声不是 {lang} 时，平台机器翻译的那条不算）。"
+                    f"/setting 里把「转写方式」改成「两者」或「只要 Whisper」就会用 Whisper 转。")
+            await self._tr_done(job)
+            return
+
+        job.lane = "tr"
+        await db.update_task(job.task_id, lane="tr", state="pending")
+        ahead = self._trq().qsize() + sum(
+            1 for j in self._active.values() if j.lane == "tr" and j is not job)
+        if x.get("subs_found"):
+            head = "平台字幕已发出，"
+        elif x["mode"] == "both":
+            head = f"没有可用的 {lang} 平台字幕，"
+        else:
+            head = ""
+        await self._say(job, f"{head}Whisper 转写排队中"
+                        + (f"（前面 {ahead} 个）…" if ahead else "…"))
+        await self._trq().put(job)
+
+    async def _tr_platform(self, job: Job, info_path, track: str, auto: bool) -> None:
+        """下载一条平台字幕，转成 srt 发出去。带时间段时只留那一段。"""
+        x = job.extra
+        f = await transcribe.fetch_subs(info_path, track, auto,
+                                        info_path.with_name(self._tr_base(job).name + ".subs"))
+        ranged = x["start"] is not None
+        cues = transcribe.clip(transcribe.cues_from_file(f, auto),
+                               x["lo"] if ranged else None, x["hi"] if ranged else None)
+        if not cues:
+            return
+        kind = "自动字幕" if auto else "人工字幕"
+        name = f"{transcribe.file_stem(x['title'], x['start'], x['hi'])}.{x['site']}.srt"
+        await self._tr_send(job, name, transcribe.to_srt(cues),
+                            f"📝 {x['site'].capitalize()} {kind} · {track}" + self._tr_where(x))
+        x["subs_found"] = True
+
+    @staticmethod
+    def _tr_where(x: dict) -> str:
+        span = (f" · {transcribe.fmt_clock(x['lo'])}–{transcribe.fmt_clock(x['hi'])}"
+                if x.get("start") is not None else "")
+        return f"{span}\n{html.escape(x.get('title') or '')}"
+
+    async def _tr_whisper(self, job: Job) -> None:
+        """第二步（转写队列，一次一个）：只下音频，子进程里 Whisper 转写，发 srt。"""
+        x = job.extra
+        why = transcribe.unavailable()
+        if why:
+            raise transcribe.TranscribeError(why)
+        lo, hi = x["lo"], x["hi"]
+        model = CFG.whisper_model
+        CFG.tmp_dir.mkdir(parents=True, exist_ok=True)
+        # 音频是整段下载（见 transcribe.py 开头），按 160 kbps 的上限估体积
+        need = int((x.get("duration") or hi) * transcribe.AUDIO_BPS_EST * CFG.disk_headroom)
+        free = shutil.disk_usage(CFG.tmp_dir).free
+        if free < need:
+            raise transcribe.TranscribeError(
+                f"磁盘空间不足：音频约需 {streamer.human_size(need)}，"
+                f"{CFG.tmp_dir} 只剩 {streamer.human_size(free)}。")
+
+        base = self._tr_base(job)
+        phase = f"转写中（Whisper {model}）"
+        try:
+            await self._say(job, "正在下载音频…")
+            audio = await transcribe.fetch_audio(
+                x["url"], base.with_name(base.name + ".audio"),
+                lambda d, t: self._tr_progress(
+                    job, "正在下载音频", d / t if t else 0,
+                    f"{streamer.human_size(d)}/{streamer.human_size(t)}" if t else ""))
+            await db.update_task(job.task_id, tmp_path=str(audio))
+            job.last_edit = 0.0
+            await self._say(job, phase + "…")
+            t0 = time.monotonic()
+            cues = await transcribe.run_whisper(
+                audio, base.with_name(base.name + ".segs.json"), x["lang"], lo, hi,
+                lambda f: self._tr_progress(job, phase, f))
+            took = time.monotonic() - t0
+        finally:
+            transcribe.cleanup(base)
+            await db.update_task(job.task_id, tmp_path=None)
+
+        if not cues:
+            raise transcribe.TranscribeError("Whisper 没有识别出任何语音（这一段像是没有人声）。")
+        log.info("task=%s Whisper %s 转写 %ss 音频用时 %.0fs", job.task_id, model, hi - lo, took)
+        name = f"{transcribe.file_stem(x['title'], x['start'], hi)}.whisper-{model}.srt"
+        await self._tr_send(
+            job, name, transcribe.to_srt(cues),
+            f"🎧 Whisper {model} · {x['lang']} · 音频 {transcribe.fmt_clock(hi - lo)}"
+            f" · 用时 {transcribe.fmt_clock(took)}" + self._tr_where(x))
+        await self._tr_done(job)
+
+    def _tr_progress(self, job: Job, phase: str, frac: float, detail: str = "") -> None:
+        """转写的进度条，节流同 _progress。"""
+        now = time.monotonic()
+        if now - job.last_edit < CFG.progress_interval and frac < 1:
+            return
+        job.last_edit = now
+        pct = max(0.0, min(1.0, frac)) * 100
+        self._keep(self._say(
+            job, f"{phase}\n{rich.bar(pct)} {pct:.0f}%" + (f" · {detail}" if detail else "")))
+
+    async def _tr_send(self, job: Job, name: str, text: str, caption: str) -> None:
+        """字幕文件先由 bot 发进中转频道，再照常复制给本人；带 fw 时从那儿转一份。
+
+        不记 relay_ids：那是「只差投递」的标记，记了重启后会走错路。
+        """
+        from aiogram.types import BufferedInputFile
+        relay = await acl.relay_channel_for(job.owner_id)
+        m = await self.bot.send_document(
+            relay, BufferedInputFile(text.encode("utf-8"), filename=name), caption=caption)
+        await sender.deliver(self.bot, relay, [m.message_id],
+                             job.request_chat_id, job.request_msg_id, False)
+        if not job.forward_to:
+            return
+        try:
+            suid = acl.session_user(job.owner_id)
+            client = await POOL.acquire(suid)
+            async with POOL.using(suid):
+                await forward.send(client, job.forward_to, relay, [m.message_id])
+        except Exception as e:  # noqa: BLE001
+            log.warning("task=%s 字幕转发失败: %s", job.task_id, e)
+            try:
+                await self.bot.send_message(job.request_chat_id, f"⚠️ {name} 转发失败：{e}")
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def _tr_done(self, job: Job) -> None:
+        await db.update_task(job.task_id, state="done", error=None)
+        await db.bump_usage(job.owner_id, 0)
+        await self._drop_status(job)
 
     # ------------------------------------------------------------ 收尾
 

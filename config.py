@@ -55,6 +55,14 @@ class Config:
     stall_timeout: int
     log_level: str
 
+    # 转写（tr）。可选功能，TRANSCRIBE=1 才开，由 init.sh 询问后写入
+    transcribe: bool
+    whisper_model: str
+    whisper_threads: int
+    whisper_dir: Path
+    transcribe_max_minutes: int
+    ytdlp_proxy: str
+
 
 CFG = Config(
     api_id=int(_req("API_ID")),
@@ -78,4 +86,13 @@ CFG = Config(
     # 传输超过这么多秒没有任何进展就判定卡死、中断重试；0 表示不看管
     stall_timeout=_int("STALL_TIMEOUT", 300),
     log_level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    transcribe=os.getenv("TRANSCRIBE", "").strip() == "1",
+    whisper_model=os.getenv("WHISPER_MODEL", "").strip() or "small",
+    # 默认用一半的核心，给同机的其他服务留余地
+    whisper_threads=int(os.getenv("WHISPER_THREADS", "").strip()
+                        or max(1, (os.cpu_count() or 2) // 2)),
+    whisper_dir=Path(os.getenv("WHISPER_DIR", "").strip()
+                     or Path(__file__).resolve().parent / "models").expanduser(),
+    transcribe_max_minutes=_int("TRANSCRIBE_MAX_MINUTES", 30),
+    ytdlp_proxy=os.getenv("YTDLP_PROXY", "").strip(),
 )

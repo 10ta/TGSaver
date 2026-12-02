@@ -67,3 +67,7 @@ htmlcov/
 *~
 .DS_Store
 Thumbs.db
+
+# 转写功能：Whisper 模型（WHISPER_DIR 的默认位置）、服务用户 HOME 下的缓存（deno / yt-dlp / huggingface）
+models/
+.cache/

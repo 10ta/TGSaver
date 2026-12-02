@@ -37,6 +37,7 @@ import pack
 import prefs
 import rich
 import streamer
+import transcribe
 import tweet
 from config import CFG
 from parser import (
@@ -141,6 +142,27 @@ HELP = """<b>TgSaver</b> — 把 Telegram 消息原样取回来给你。
 
 机主另有 /admin 查看管理命令。"""
 
+# 转写只对机主开放，装了才出现在 /help 里
+TR_HELP = """<b>⑦ 视频字幕：tr（机主）</b>
+YouTube / Twitch 回放链接后面加 <code>tr</code>，回带时间轴的字幕文件（.srt）：
+
+<code>youtu.be/XXXX tr</code>  整段，法语
+<code>youtu.be/XXXX tr 12:30-18:00</code>  只要这一段
+<code>youtu.be/XXXX tr en</code>  指定语言（默认 fr）
+
+先回平台字幕（几秒），再回 Whisper 转写（看长度，几分钟到几十分钟）。
+在 /setting 的「转写方式」里可以只要其中一种。只取字幕和音频，不存视频。
+不带时间段时最长 {max} 分钟；可以和 <code>fw</code> 一起用。
+
+"""
+
+
+def help_text(user_id: int) -> str:
+    if acl.is_owner(user_id) and CFG.transcribe:
+        return HELP.replace("<b>命令</b>", TR_HELP.format(
+            max=CFG.transcribe_max_minutes) + "<b>命令</b>", 1)
+    return HELP
+
 
 @router.message(CommandStart())
 @router.message(Command("help"))
@@ -151,7 +173,8 @@ async def cmd_start(m: Message) -> None:
         # 启动时机主若还没和 bot 建立会话，管理菜单会注册失败，这里补一次
         await menu.ensure_owner_menu(m.bot)
     # 富文本：一节一个折叠块；发不出去退回纯文本
-    await rich.reply(m, rich.fold_sections(HELP), HELP)
+    text = help_text(m.from_user.id)
+    await rich.reply(m, rich.fold_sections(text), text)
 
 
 @router.message(Command("status"))
@@ -166,7 +189,7 @@ async def cmd_status(m: Message) -> None:
     p = await db.traffic_by_path()
     up = q["uptime"]
 
-    pending = q["fast"] + q["slow"] + q.get("waiting", 0)
+    pending = q["fast"] + q["slow"] + q.get("tr", 0) + q.get("waiting", 0)
     lines = [
         f"<b>凭据</b>　{sess.get(row['session_status'] if row else 'none', '未知')}",
         f"<b>运行</b>　{up // 3600}h{(up % 3600) // 60}m",
@@ -181,6 +204,7 @@ async def cmd_status(m: Message) -> None:
     ]
     if pending:
         lines += ["", f"<b>队列</b>　快 {q['fast']} · 慢 {q['slow']}"
+                  + (f" · 转写 {q['tr']}" if q.get("tr") else "")
                   + (f" · 等待重试 {q['waiting']}" if q.get("waiting") else "")]
     # 富文本：两列表格；发不出去退回纯文本
     await rich.reply(m, rich.table("状态", lines), "\n".join(lines))
@@ -546,7 +570,7 @@ async def cmd_killall(m: Message) -> None:
         return
 
     q = RUNNER.stats()
-    if q["fast"] + q["slow"] + q["active"] + q.get("waiting", 0) == 0:
+    if q["fast"] + q["slow"] + q.get("tr", 0) + q["active"] + q.get("waiting", 0) == 0:
         await m.reply("当前没有进行中或排队中的任务。")
         return
 
@@ -678,6 +702,16 @@ async def on_text(m: Message) -> None:
         if not text.strip():
             return                      # 只写了 fw，用途是设默认去向
 
+    # 转写：视频链接 + tr。排在抓取前面，免得 tr 后面的语言代码、时间段被别的规则误认
+    try:
+        tr_req = transcribe.parse_request(text)
+    except transcribe.TrParseError as e:
+        await m.reply(str(e))
+        return
+    if tr_req is not None:
+        await do_transcribe(m, tr_req, fw_to, fw_bad)
+        return
+
     # 抓取判断必须排在 find_links 前面：t.me/some_bot 这种"只有对话名、
     # 没有消息 id"的地址也会被 find_links 抓到，然后在 parse_link 那里
     # 报一句"缺少消息 id"，用户就看不到抓取效果了。
@@ -708,11 +742,7 @@ async def on_text(m: Message) -> None:
     if fw_bad:
         # 写了 fw 但去向看不懂：链接照常处理，只是不转发。
         # 明确说出来，免得以为转发了。只在有链接时提示，普通句子里的 fw 不打扰。
-        await m.reply(
-            f"fw 后面的 <code>{html.escape(fw_bad)}</code> 不像转发去向，"
-            f"这次不转发。\n"
-            f"去向可以写 <code>optv4</code>、<code>@optv4</code>、"
-            f"<code>t.me/optv4</code> 或数字 id。")
+        await _warn_fw(m, fw_bad)
 
     # 推文：多条合并成一个任务，拼成一条消息返回
     if tweets:
@@ -738,6 +768,32 @@ async def on_text(m: Message) -> None:
     if valid:
         await RUNNER.submit(m.from_user.id, " ".join(valid), m.chat.id,
                             m.message_id, forward_to=fw_to)
+
+
+async def _warn_fw(m: Message, fw_bad: str) -> None:
+    await m.reply(
+        f"fw 后面的 <code>{html.escape(fw_bad)}</code> 不像转发去向，"
+        f"这次不转发。\n"
+        f"去向可以写 <code>optv4</code>、<code>@optv4</code>、"
+        f"<code>t.me/optv4</code> 或数字 id。")
+
+
+async def do_transcribe(m: Message, req: "transcribe.TrRequest",
+                        fw_to: Optional[str], fw_bad: Optional[str]) -> None:
+    """视频链接 + tr → 字幕文件。转写是重活，只对机主开放。"""
+    uid = m.from_user.id
+    if not acl.is_owner(uid):
+        await m.reply(transcribe.OWNER_ONLY)
+        return
+    p = await prefs.get(uid)
+    why = transcribe.unavailable(need_whisper=p.tr_mode != "subs")
+    if why:
+        await m.reply(why)
+        return
+    if fw_bad:
+        await _warn_fw(m, fw_bad)
+    await RUNNER.submit(uid, req.url, m.chat.id, m.message_id,
+                        forward_to=fw_to, extra=req.to_extra(p.tr_mode))
 
 
 async def _resolve_forward(m: Message, spec: str | None) -> str | None:

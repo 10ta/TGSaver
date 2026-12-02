@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Whisper 转写子进程。由 transcribe.run_whisper 启动，不 import 项目里的任何模块。
+
+单独一个进程的理由：
+  - 转写会占满分到的 CPU 几分钟到几十分钟，放在 bot 进程里会卡住事件循环；
+  - 跑完进程退出，模型占的几百 MB 内存立即还给系统；
+  - /killall 直接杀掉进程即可，不用在推理中途想办法打断。
+
+    whisper_job.py --audio a.webm --out segs.json --model small --dir models \\
+                   --threads 1 --lang fr --start 750 --end 1080
+    whisper_job.py --download --model small --dir models      # init.sh 预下载模型
+
+stdout 协议（一行一条）：
+    P <秒>     转写进度：已转到这一段里的第几秒
+    E <说明>   出错原因（随后以非 0 退出）
+结果写到 --out：{"segments": [[开始, 结束, 文字], ...]}，时间相对于 --start。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+
+SR = 16000
+
+
+def say(tag: str, text: str) -> None:
+    print(f"{tag} {text}", flush=True)
+
+
+def decode_section(path: str, start: float = 0.0, end: float | None = None):
+    """只解码 [start, end) 这一段，重采样成 16 kHz 单声道 float32。
+
+    faster-whisper 自带的 decode_audio 会把整个文件解码进内存（3 小时 ≈ 700 MB），
+    这里先 seek 到起点附近再解码，到终点就停，内存只和这一段的长度有关。
+    """
+    import av
+    import numpy as np
+
+    buf = bytearray()
+    first: float | None = None        # 第一块保留下来的音频的起始时间
+    with av.open(path, mode="r") as c:
+        st = c.streams.audio[0]
+        if start > 0:
+            c.seek(int(start / st.time_base), stream=st, backward=True, any_frame=False)
+        rs = av.AudioResampler(format="s16", layout="mono", rate=SR)
+        done = False
+        for packet in c.demux(st):
+            try:
+                frames = packet.decode()
+            except (av.error.InvalidDataError, av.error.FFmpegError):
+                continue
+            for fr in frames:
+                t = fr.time
+                if t is not None:
+                    if end is not None and t >= end:
+                        done = True
+                        break
+                    if t + fr.samples / fr.sample_rate <= start:
+                        continue
+                    if first is None:
+                        first = t
+                elif first is None:
+                    first = start
+                for out in rs.resample(fr):
+                    buf += out.to_ndarray().tobytes()
+            if done:
+                break
+        for out in rs.resample(None):
+            buf += out.to_ndarray().tobytes()
+
+    audio = np.frombuffer(bytes(buf), dtype=np.int16).astype(np.float32) / 32768.0
+    # seek 落在起点之前的关键帧上，开头多出来的那一截切掉；结尾按长度截齐
+    lead = int(round(max(0.0, start - (first if first is not None else start)) * SR))
+    audio = audio[lead:]
+    if end is not None:
+        audio = audio[: int(round((end - start) * SR))]
+    return audio
+
+
+def load_model(name: str, root: str, threads: int):
+    from faster_whisper import WhisperModel
+
+    kw = dict(device="cpu", compute_type="int8", cpu_threads=threads, download_root=root)
+    try:
+        # 先只用本地文件：模型 init.sh 已经预下载好了，每次都去 HuggingFace 核对版本只是白等
+        return WhisperModel(name, local_files_only=True, **kw)
+    except Exception:  # noqa: BLE001
+        return WhisperModel(name, **kw)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--audio")
+    ap.add_argument("--out")
+    ap.add_argument("--model", default="small")
+    ap.add_argument("--dir", required=True)
+    ap.add_argument("--threads", type=int, default=1)
+    ap.add_argument("--lang", default="fr")
+    ap.add_argument("--start", type=float, default=0.0)
+    ap.add_argument("--end", type=float, default=None)
+    ap.add_argument("--download", action="store_true")
+    a = ap.parse_args()
+
+    # 让同机的代理、网站等服务优先：CPU 紧张时先让给它们
+    try:
+        os.nice(10)
+    except OSError:
+        pass
+
+    if a.download:
+        load_model(a.model, a.dir, a.threads)
+        say("OK", f"模型 {a.model} 已就绪（{a.dir}）")
+        return 0
+
+    t0 = time.monotonic()
+    audio = decode_section(a.audio, a.start, a.end)
+    if audio.size == 0:
+        say("E", "这一段解码出来没有声音（时间段超出了音频长度？）")
+        return 2
+    say("D", f"{audio.size / SR:.1f}")
+    model = load_model(a.model, a.dir, a.threads)
+    segments, _info = model.transcribe(audio, language=a.lang, vad_filter=True)
+    out = []
+    for s in segments:
+        out.append([round(s.start, 3), round(s.end, 3), s.text.strip()])
+        say("P", f"{s.end:.2f}")
+    tmp = a.out + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"segments": out, "seconds": round(time.monotonic() - t0, 1)}, f,
+                  ensure_ascii=False)
+    os.replace(tmp, a.out)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as e:  # noqa: BLE001
+        say("E", f"{type(e).__name__}: {e}")
+        sys.exit(1)

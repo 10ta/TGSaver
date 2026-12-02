@@ -297,7 +297,8 @@ async def queue_stats() -> dict[str, int]:
            WHERE state IN ('pending','running','relayed') GROUP BY lane, state"""
     )
     out = {"fast_pending": 0, "fast_running": 0, "fast_relayed": 0,
-           "slow_pending": 0, "slow_running": 0, "slow_relayed": 0}
+           "slow_pending": 0, "slow_running": 0, "slow_relayed": 0,
+           "tr_pending": 0, "tr_running": 0}
     for r in await cur.fetchall():
         key = f"{r['lane']}_{r['state']}"
         if key in out:

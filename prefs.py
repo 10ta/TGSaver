@@ -21,6 +21,8 @@
                               fw：bot 是去向频道的发帖管理员时由 bot 发同样的一份，
                               否则 user 账号转发经典（隐藏来源会丢按钮、卡片藏不住来源）
     tweet_mode    推文形态    auto / preview / media 轮换
+    tr_mode       转写方式    both（默认，平台字幕 + Whisper）/ subs 只要平台字幕 /
+                              whisper 只要 Whisper，轮换。只有机主、且装了转写功能时显示
     fw 默认去向   只能清除；设置去向仍然用 `fw 去向`
 """
 from __future__ import annotations
@@ -36,12 +38,14 @@ from aiogram.filters import Command
 import acl
 import db
 import tweet
+from config import CFG
 
 log = logging.getLogger("prefs")
 
 TWEET_MODES = ("auto", "preview", "media")
 UI_STYLES = ("rich", "merged", "classic")
 CARD_LAYOUTS = tweet.CARD_LAYOUTS
+TR_MODES = ("both", "subs", "whisper")       # 和 transcribe.MODES 一致
 
 
 @dataclass(frozen=True)
@@ -56,6 +60,7 @@ class Prefs:
     ui_style: str = "rich"
     card_layout: str = "compact"
     tweet_mode: str = "auto"
+    tr_mode: str = "both"
 
     def ui(self) -> str:
         """推文说明样式，传给 tweet.plan / plan_batch。"""
@@ -116,6 +121,9 @@ def _decode(raw) -> Prefs:
         elif k == "card_layout":
             if v in CARD_LAYOUTS:
                 clean[k] = v
+        elif k == "tr_mode":
+            if v in TR_MODES:
+                clean[k] = v
         elif isinstance(v, bool):
             clean[k] = v
     return replace(base, **clean)
@@ -140,6 +148,7 @@ async def update(user_id: int, **changes) -> Prefs:
 _MODE_TEXT = {"auto": "自动", "preview": "预览", "media": "原始媒体"}
 _UI_TEXT = {"rich": "按钮卡片", "merged": "合一", "classic": "经典"}
 _LAYOUT_TEXT = {"compact": "紧凑", "quote": "引用"}
+_TR_TEXT = {"both": "两者", "subs": "只要平台字幕", "whisper": "只要 Whisper"}
 
 SETTING_TEXT = (
     "<b>⚙️ 设置</b>　点按钮切换，立即生效\n\n"
@@ -155,9 +164,16 @@ SETTING_TEXT = (
     "<b>卡片版式</b>　卡片和合一里文字的排法：紧凑（条目间只留间距）或引用（每条一个引用块）\n"
     "<b>推文形态</b>　自动：预览有媒体就发预览，没有就发原始媒体"
 )
+TR_SETTING = ("\n<b>转写方式</b>　tr 回什么：两者＝先回平台字幕、再回 Whisper；"
+              "只要平台字幕（没有就告诉你）；只要 Whisper")
 
 
-def keyboard(p: Prefs, last_forward: str | None) -> InlineKeyboardMarkup:
+def show_tr(user_id: int) -> bool:
+    """「转写方式」只给机主看，而且要装了转写功能。"""
+    return acl.is_owner(user_id) and CFG.transcribe
+
+
+def keyboard(p: Prefs, last_forward: str | None, tr: bool = False) -> InlineKeyboardMarkup:
     """开关按钮。开着的用 success（绿），清除类用 danger（红），其余默认色。
 
     ✅/⬜ 留着：不认按钮颜色的旧客户端靠它看状态。
@@ -178,6 +194,8 @@ def keyboard(p: Prefs, last_forward: str | None) -> InlineKeyboardMarkup:
          b(f"卡片版式：{_LAYOUT_TEXT[p.card_layout]}", "card_layout")],
         [b(f"推文形态：{_MODE_TEXT[p.tweet_mode]}", "tweet_mode")],
     ]
+    if tr:
+        rows.append([b(f"转写方式：{_TR_TEXT[p.tr_mode]}", "tr_mode")])
     if last_forward:
         rows.append([b(f"清除 fw 默认去向（{last_forward}）", "fw_clear", "danger")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -188,6 +206,9 @@ def toggle(p: Prefs, key: str) -> dict:
     if key == "tweet_mode":
         i = TWEET_MODES.index(p.tweet_mode)
         return {"tweet_mode": TWEET_MODES[(i + 1) % len(TWEET_MODES)]}
+    if key == "tr_mode":
+        i = TR_MODES.index(p.tr_mode)
+        return {"tr_mode": TR_MODES[(i + 1) % len(TR_MODES)]}
     if key == "card_layout":
         i = CARD_LAYOUTS.index(p.card_layout)
         return {"card_layout": CARD_LAYOUTS[(i + 1) % len(CARD_LAYOUTS)]}
@@ -214,8 +235,9 @@ async def cmd_setting(m: Message) -> None:
         return
     uid = m.from_user.id
     row = await db.get_user(uid)
-    await m.reply(SETTING_TEXT, reply_markup=keyboard(
-        await get(uid), row["last_forward"] if row else None))
+    tr = show_tr(uid)
+    await m.reply(SETTING_TEXT + (TR_SETTING if tr else ""), reply_markup=keyboard(
+        await get(uid), row["last_forward"] if row else None, tr))
 
 
 @router.callback_query(F.data.startswith("pf:"))
@@ -239,7 +261,8 @@ async def on_press(q: CallbackQuery) -> None:
     row = await db.get_user(uid)
     try:
         await q.message.edit_reply_markup(
-            reply_markup=keyboard(p, row["last_forward"] if row else None))
+            reply_markup=keyboard(p, row["last_forward"] if row else None,
+                                  show_tr(uid)))
     except Exception as e:  # noqa: BLE001
         log.debug("刷新设置按钮失败: %s", e)
     await q.answer(toast)

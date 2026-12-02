@@ -42,7 +42,8 @@ TgSaver 用一个私有中转频道把这三道坎一次绕开：
 - **收集箱**：随手转发一批媒体给 bot，`/pack` 一键组装成相册，零流量
 - **任务持久化**，进程崩溃重启自动续跑，启动时清空上次遗留的临时文件
 - **凭据加密存储**，密钥与数据库分离
-- **依赖只有 7 个**（其中 aiohttp 本来就随 aiogram 安装），无 Docker、无 Redis、无 Celery
+- **视频字幕（可选）**：YouTube / Twitch 回放链接加 `tr`，回平台字幕和 Whisper 转写的 `.srt`，见「视频字幕：tr」
+- **核心依赖 7 个**（其中 aiohttp 本来就随 aiogram 安装），转写为可选、单独一份依赖；无 Docker、无 Redis、无 Celery
 - **多用户预留**，改一行开关即可开启
 
 ---
@@ -165,6 +166,8 @@ journalctl -u tgsaver -f
 | `PROGRESS_INTERVAL` | 5 | 进度条刷新秒数，太小会触发限流 |
 | `STALL_TIMEOUT` | 300 | 超过这么多秒没有任何进展就判定卡死，中断并换连接重试；`0` = 不看管 |
 | `AIOGRAM_EAGER` | 0 | `1` = aiogram 模型启动时全部构建（原行为，多占约 90 MB）。默认按需构建 |
+
+转写（`tr`）的配置见「视频字幕：tr → 配置」。
 
 **内存。** 空载常驻约 110 MB，主要是依赖库本身：Telethon 约 30 MB、aiogram 约 30 MB、
 aiohttp 和解释器约 40 MB，bot 自己的代码不到 3 MB。aiogram 原本在导入时把 600 多个
@@ -510,6 +513,74 @@ Telegram 客户端看到消息以 `@botname ` 开头会拦截成 inline 查询�
 | `@bot 5`、`>bot 5` | `t.me/bot 5` 或 `.bot 5` |
 | `123456789 3` | `t.me/c/123456789 3` 或 `-100…` |
 
+### 视频字幕：tr
+
+可选功能，只对机主开放。给 bot 发视频链接加 `tr`，回一份带时间轴的字幕文件（`.srt`），
+用作听写批改的对照稿。只取字幕和音频，**不保存视频**。
+
+```
+https://youtu.be/XXXX tr                 整段，法语
+https://youtu.be/XXXX tr 12:30-18:00     只要这一段（时间写 分:秒 或 时:分:秒）
+https://youtu.be/XXXX tr en              指定语言（默认 fr）
+https://youtu.be/XXXX tr fw 我的频道      和 fw 一起用：另转一份过去
+```
+
+支持 `youtube.com`（watch / shorts / live）、`youtu.be`、`twitch.tv/videos/`，
+其余网站回一句「暂不支持」。不带 `tr` 的 YouTube 链接照旧不处理；`tr` 后面写了看不懂的
+东西会明确提示。授权用户发 `tr` 回「仅机主可用」。
+
+**两步产出**
+
+| 步骤 | 做什么 | 耗时 | 回什么 |
+|---|---|---|---|
+| ① 平台字幕 | yt-dlp 只取字幕，人工字幕优先，其次原声的自动字幕 | 几秒 | `标题.youtube.srt`，说明里写人工 / 自动 |
+| ② Whisper | 只下音频，子进程里 faster-whisper 转写 | 看长度 | `标题.whisper-base.srt`，说明里写用时 |
+
+默认两步都做：① 先回，② 做完再回；① 没有字幕时只做 ②。`/setting` 的「转写方式」
+可改成「只要平台字幕」或「只要 Whisper」。带时间段时两份字幕都只含那一段，
+时间轴和原视频一致（12:30 开始的那句就标 00:12:30）。
+
+几个取舍：
+
+- **自动字幕只要原声那条。** YouTube 会把原声的识别结果机器翻译成各种语言，原声不是法语时
+  那条「fr」是翻译出来的，拿来对照听写没有意义，当作没有字幕。
+- **字幕取 json3 原文自己转 srt**，不用 ffmpeg 转：自动字幕的 vtt 是两行滚动显示，
+  直接转每句会出现两遍。
+- **不用 ffmpeg。** yt-dlp 的时间段下载靠 ffmpeg，而 ffmpeg 不支持 socks5 代理，
+  被 YouTube 拦、必须走代理时音频那一步会直连失败。所以整段下载低码率音频
+  （约 25 MB/小时，下完即删），由子进程只解码需要的那一段。
+- **Whisper 在子进程里跑**（`whisper_job.py`）：不卡 bot 的事件循环；跑完进程退出，
+  模型占的内存立即还回去；`/killall` 直接杀进程。子进程降了优先级（nice 10），
+  CPU 紧张时先让给同机的代理和网站。
+- **一次只转一个**：转写单独一个队列、一个 worker，不占慢通道。转写中发普通链接照常秒回。
+- **限制**：不带时间段时视频最长 30 分钟（带时间段时管那一段的长度）；直播中、
+  还没开始、刚结束还在处理的拒绝；下载前先查时长和磁盘余量（剩余 > 音频估算 × 1.2）。
+- **重启**：任务参数随任务落库。平台字幕发过就不再发；Whisper 那一步从头重跑。
+
+**安装。** `init.sh` / `update.sh` 第一次运行时问一次要不要装，答案记在 `.env` 的
+`TRANSCRIBE`（1 / 0），以后不再问；想改主意就把那一行清空再跑。选了装会顺带问 yt-dlp 的代理。
+装的内容在 `requirements-transcribe.txt`，全部进 venv，不装系统包：
+
+- `yt-dlp[default]`（带 yt-dlp-ejs）。`update.sh` 每次都 `pip install -U`：YouTube 经常改接口，旧版本会突然失效
+- `deno`：新版 yt-dlp 要靠 JS 运行时解 YouTube 的校验，PyPI 上的 deno 包自带二进制
+- `faster-whisper`（带 ctranslate2、PyAV、onnxruntime 等）
+
+venv 因此多约 500 MB；模型预下载到 `models/`。`uninstall.sh` 会问要不要删模型目录。
+
+**配置**（`.env`，都有默认值）
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `TRANSCRIBE` | 空 | `1` 开启。空 = 还没问过 |
+| `WHISPER_MODEL` | 按内存 | `base`（约 150 MB）/ `small`（约 500 MB）/ `medium`（约 1.5 GB）。没写时 init.sh 选：总内存不到 3 GB 用 `base`，否则 `small` |
+| `WHISPER_THREADS` | 核心数一半，至少 1 | 转写用的线程数 |
+| `WHISPER_DIR` | `models/` | 模型存放处。放到代码目录外要在 `tgsaver.service` 的 `ReadWritePaths` 加上 |
+| `TRANSCRIBE_MAX_MINUTES` | 30 | 要转写的最长分钟数，`0` = 不限 |
+| `YTDLP_PROXY` | 空 | 如 `socks5://127.0.0.1:7050`。报「Sign in to confirm you're not a bot」时填 |
+
+**速度。** 每次转写的说明里都写着「音频多长、用时多久」，日志里也有一行
+`Whisper … 转写 N s 音频用时 M s`。实测（2 核 / 2 GB，`base`，1 线程）：待补。
+
 ## 保真边界
 
 能完整保留：文本与全部 entities（粗体、链接、代码块）、照片、视频、
@@ -614,6 +685,7 @@ t.me/对话名 1-5    抓私聊内容（没有消息链接的用这个）
 | 说明样式 | 按钮卡片 | 按钮卡片 → 合一 → 经典，轮换。按钮卡片：原帖和 via 做成按钮、相册后跟富文本卡片；合一：相册连同文字和按钮整条一条富文本；经典：全部写进说明。见「推文 → 说明样式」 |
 | 卡片版式 | 紧凑 | 卡片和合一里文字的排法：紧凑（条目之间只留间距）/ 引用（每条一个引用块），轮换 |
 | 推文形态 | 跟随 `TWEET_MODE` | 自动 → 预览 → 原始媒体，轮换 |
+| 转写方式 | 两者 | 两者 → 只要平台字幕 → 只要 Whisper，轮换。只有机主、且装了转写功能时显示 |
 | fw 默认去向 | — | 设过才显示，点一下清除 |
 
 按钮带颜色：开着的是绿色（success），清除类是红色（danger）；✅/⬜ 保留给不认颜色的旧客户端。
@@ -677,7 +749,9 @@ rich.py           富文本工具：/help 折叠、/status 表格、进度条
 pack.py           收集箱与 /pack 组装
 spoiler.py        剧透总开关的统一处理（零流量重发）
 tweet.py          推文链接识别、FxTwitter API 解析、消息组装
-taskqueue.py      双通道队列、重试、FloodWait、进度
+transcribe.py     tr：指令解析、选字幕轨、字幕转 srt、调 yt-dlp 和 Whisper 子进程
+whisper_job.py    Whisper 转写子进程（只解码需要的那段音频，结果写文件）
+taskqueue.py      双通道队列 + 转写队列、重试、FloodWait、进度
 admin.py          用户管理与审批
 login.py          首次交互登录
 genkey.py         生成加密密钥
@@ -685,7 +759,8 @@ tests/            测试
 
 init.sh           一键部署 / 修复（幂等，可反复跑）
 update.sh         一键更新：提交 / 推送（带隐私检查和测试）→ 部署 → 确认重启
-uninstall.sh      卸载服务，保留代码、配置和登录凭据
+uninstall.sh      卸载服务，保留代码、配置和登录凭据（会问要不要删 Whisper 模型）
+requirements-transcribe.txt   转写功能的可选依赖
 ```
 
 ---
@@ -765,7 +840,7 @@ pip install pytest pytest-asyncio
 pytest -q
 ```
 
-744 项，覆盖：
+846 项（没装转写依赖时 845 项 + 1 项跳过），覆盖：
 
 - **链接解析**的全部形态，含论坛话题三段式（中间那个数字是话题 id 不是消息 id，
   这是最容易写错的地方）、`?single`、`tg://` 协议、各类非法输入
@@ -797,6 +872,12 @@ pytest -q
   让 Telethon 自己的参数校验和请求构造真实执行。之前这几个函数的测试把函数
   本身替换掉了，结果漏掉了两个错（带预览的消息要用 sendMedia 而非 sendMessage；
   带说明的相册实体必须每项一份）
+- **转写（tr）**：指令的各种写法（时间段、语言、大小写、和 `fw` 并用、看不懂要提示、
+  不带 tr 的链接和普通句子不误伤）、时长上限与时间段裁剪、直播拒绝、选字幕轨（人工优先、
+  机器翻译的自动字幕不算）、json3 / 滚动 vtt 转 srt、时间轴加回偏移、文件名清洗、
+  功能没装时的回复；yt-dlp 和 Whisper 用假子进程替身：代理参数、报错说人话、
+  `/killall` 时杀掉子进程并删掉音频、看门狗心跳、硬超时；队列：两步流程、只要平台字幕 /
+  只要 Whisper、重启不重发、重启回到转写队列、仅机主可用；装了 PyAV 时再验分段解码切点精确到采样
 - **部署配置**：服务文件不能把可写路径放在 `/tmp` 下（重启后消失，服务起不来）、
   临时目录由 systemd 管理、代码默认值 / `.env.example` / 服务文件三处一致
 - **抓取写法**：数字永远是第几条、目标只有三种写法、消息 id 写在链接路径里、

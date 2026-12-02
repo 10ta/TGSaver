@@ -14,6 +14,7 @@
 # 代码目录就是部署目录（/opt/tgsaver），属主是 tgsaver。脚本会自动加 git safe.directory 例外，
 # 结束时（包括失败、Ctrl-C）把属主还给 tgsaver，.env 和数据库保持 600。
 # 需要重新登录 Telegram 时会停下来提示，去手动运行 ./init.sh 完成登录。卸载用 ./uninstall.sh。
+# 转写功能（tr）还没决定装不装时，在这里问一次；装了的每次顺手升级 yt-dlp。
 # ==== 公共部分 v1（各仓库的 update.sh 里这一段完全相同，改的时候一起改）====
 [ -n "${BASH_VERSION:-}" ] || exec bash "$0" "$@"
 set -euo pipefail
@@ -220,6 +221,40 @@ commit_local() {
   ok "已提交：$msg"
 }
 
+# tr_setup：转写功能（可选）。还没决定装不装时在这里问一次（下面调 init.sh 时读不到终端），
+# 答案记进 .env 的 TRANSCRIBE，由 init.sh 照此安装。装了的每次顺手升级 yt-dlp：
+# YouTube 经常改接口，旧版本会突然失效。
+env_put() {   # env_put 键 值：改 .env 里的一行，没有就追加
+  if grep -qE "^$1=" .env; then sed -i "s|^$1=.*|$1=$2|" .env; else printf '%s=%s\n' "$1" "$2" >> .env; fi
+}
+tr_setup() {
+  local tr ans
+  [[ -f .env ]] || return 0
+  tr=$(grep -E '^TRANSCRIBE=' .env | tail -1 | cut -d= -f2- | tr -d '[:space:]' || true)
+  if [[ -z "$tr" && -t 0 ]]; then
+    step "转写功能（可选）"
+    echo "给 bot 发 YouTube 链接加 tr，回带时间轴的字幕（平台字幕 + Whisper 转写）。"
+    echo "代价：转写时占满一半 CPU（几分钟到几十分钟）、磁盘多约 1 GB；YouTube 常拦机房 IP，可能要走代理。"
+    ask "要装转写功能吗？[y/N] " ans
+    if [[ "${ans// }" =~ ^[yY]([eE][sS])?$ ]]; then tr=1; else tr=0; fi
+    env_put TRANSCRIBE "$tr"
+    ok "已记下（.env 里 TRANSCRIBE=$tr），下面的 init.sh 照此安装"
+    if [[ "$tr" == 1 ]]; then
+      ask "yt-dlp 走的代理（如 socks5://127.0.0.1:7050，留空 = 直连）：" ans
+      ans=${ans// }
+      if [[ -n "$ans" ]]; then env_put YTDLP_PROXY "$ans"; ok "YTDLP_PROXY=$ans"; fi
+    fi
+  fi
+  if [[ "$tr" == 1 && -x venv/bin/pip ]]; then
+    if venv/bin/pip install -q -U "yt-dlp[default]"; then
+      ok "yt-dlp 已是最新（$(venv/bin/python -m yt_dlp --version)）"
+    else
+      warn "yt-dlp 升级失败，继续用现有版本"
+    fi
+  fi
+  return 0
+}
+
 need_root
 cd "$(dirname "$SELF")"
 APP_USER=tgsaver SERVICE=tgsaver
@@ -255,6 +290,8 @@ if (( AHEAD )); then
   run_tests
   push_ahead
 fi
+
+tr_setup
 
 step "部署（init.sh）"
 bash init.sh </dev/null || die "init.sh 失败，见上面的输出。要重新登录 Telegram 的话手动运行 ./init.sh"

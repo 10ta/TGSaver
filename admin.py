@@ -114,7 +114,9 @@ async def cmd_queue(m: Message) -> None:
     await m.reply(
         f"快通道　等待 {s['fast_pending']} · 执行 {s['fast_running']}\n"
         f"慢通道　等待 {s['slow_pending']} · 执行 {s['slow_running']}\n"
-        f"待投递　{s['fast_relayed'] + s['slow_relayed']}"
+        + (f"转写　　等待 {s['tr_pending']} · 执行 {s['tr_running']}\n"
+           if s["tr_pending"] or s["tr_running"] else "")
+        + f"待投递　{s['fast_relayed'] + s['slow_relayed']}"
     )
 
 
