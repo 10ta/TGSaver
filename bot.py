@@ -154,6 +154,10 @@ YouTube / Twitch 回放链接后面加 <code>tr</code>，回带时间轴的字�
 在 /setting 的「转写方式」里可以只要其中一种。只取字幕和音频，不存视频。
 不带时间段时最长 {max} 分钟；可以和 <code>fw</code> 一起用。
 
+音频 / 视频文件（mp3、语音、视频……）也行：发文件时说明写 <code>tr</code>
+（或 <code>tr en</code>、<code>tr 2:00-5:00</code>），或者回复那条消息发 <code>tr</code>。
+文件只走 Whisper，没有大小限制。
+
 """
 
 
@@ -611,6 +615,21 @@ async def on_media(m: Message) -> None:
     """转发来的媒体先放进收集箱，不回复。/pack 时一起组装。"""
     if not await _allowed(m):
         return
+    # 音视频文件的说明以 tr 开头：转写，不进收集箱
+    if m.caption and transcribe.media_info(m) is not None:
+        has_fw, fw_spec, cap = parse_forward(m.caption)
+        try:
+            req = transcribe.parse_file_request(cap)
+        except transcribe.TrParseError as e:
+            await m.reply(str(e).replace("链接 tr", "tr"))
+            return
+        if req is not None:
+            fw_to = await _resolve_forward(m, fw_spec) if has_fw else None
+            if has_fw and fw_to is None:
+                return
+            await do_transcribe_file(m, m, req, fw_to,
+                                     None if has_fw else unrecognized_forward(cap))
+            return
     item = pack.from_message(m)
     if item is None:
         return
@@ -711,6 +730,17 @@ async def on_text(m: Message) -> None:
     if tr_req is not None:
         await do_transcribe(m, tr_req, fw_to, fw_bad)
         return
+    # 回复一条音视频消息写 tr：转写那个文件（转发来的语音带不了说明，就靠这个）
+    src = m.reply_to_message
+    if src is not None and transcribe.media_info(src) is not None:
+        try:
+            file_req = transcribe.parse_file_request(text)
+        except transcribe.TrParseError as e:
+            await m.reply(str(e).replace("链接 tr", "tr"))
+            return
+        if file_req is not None:
+            await do_transcribe_file(m, src, file_req, fw_to, fw_bad)
+            return
 
     # 抓取判断必须排在 find_links 前面：t.me/some_bot 这种"只有对话名、
     # 没有消息 id"的地址也会被 find_links 抓到，然后在 parse_link 那里
@@ -794,6 +824,33 @@ async def do_transcribe(m: Message, req: "transcribe.TrRequest",
         await _warn_fw(m, fw_bad)
     await RUNNER.submit(uid, req.url, m.chat.id, m.message_id,
                         forward_to=fw_to, extra=req.to_extra(p.tr_mode))
+
+
+async def do_transcribe_file(m: Message, src: Message, req: "transcribe.TrRequest",
+                             fw_to: Optional[str], fw_bad: Optional[str]) -> None:
+    """发来的音视频文件 + tr → Whisper 字幕。src 是带文件的那条消息。"""
+    uid = m.from_user.id
+    if not acl.is_owner(uid):
+        await m.reply(transcribe.OWNER_ONLY)
+        return
+    why = transcribe.unavailable(need_ytdlp=False)
+    if why:
+        await m.reply(why)
+        return
+    info = transcribe.media_info(src)
+    if info["duration"]:
+        # Telegram 给了时长就先核一遍，免得排队、下载完才说太长
+        try:
+            transcribe.check_length(info["duration"], req.start, req.end,
+                                    CFG.transcribe_max_minutes, what_all="音频")
+        except transcribe.TranscribeError as e:
+            await m.reply(str(e))
+            return
+    if fw_bad:
+        await _warn_fw(m, fw_bad)
+    await RUNNER.submit(uid, f"file:{info['name']}", m.chat.id, m.message_id,
+                        forward_to=fw_to,
+                        extra=transcribe.file_extra(req, src.chat.id, src.message_id, info))
 
 
 async def _resolve_forward(m: Message, spec: str | None) -> str | None:

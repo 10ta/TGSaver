@@ -477,6 +477,9 @@ class Runner:
         重启后续跑不会再发一遍。
         """
         x = job.extra
+        if x.get("file"):
+            await self._tr_take_file(job)
+            return
         why = transcribe.unavailable(need_whisper=x["mode"] != "subs")
         if why:
             raise transcribe.TranscribeError(why)
@@ -518,6 +521,37 @@ class Runner:
             await self._tr_done(job)
             return
 
+        await self._tr_handoff(job)
+
+    async def _tr_take_file(self, job: Job) -> None:
+        """发来的音频文件，第一步：复制一份到中转频道，再移交转写队列。
+
+        复制的那份是给 user 账号下载用的：bot 自己只能下 20 MB 以内的文件，
+        而且频道里的消息 id 对谁都一样，重启后照样找得到。
+        """
+        x, f = job.extra, job.extra["file"]
+        why = transcribe.unavailable(need_ytdlp=False)
+        if why:
+            raise transcribe.TranscribeError(why)
+        log.info("task=%s tr 文件：%s · %s · %s · %s", job.task_id, x["title"],
+                 streamer.human_size(f.get("size") or 0), x["lang"],
+                 "整段" if x["start"] is None
+                 else f"{transcribe.fmt_clock(x['start'])}-{transcribe.fmt_clock(x['end'])}")
+        if not f.get("relay_msg"):
+            relay = await acl.relay_channel_for(job.owner_id)
+            try:
+                r = await self.bot.copy_message(relay, f["chat"], f["msg"])
+            except TelegramBadRequest as e:
+                raise transcribe.TranscribeError(
+                    f"没法复制这个文件（原消息可能已删除，或来自禁止转发的地方）：{e.message}")
+            f.update(relay=relay, relay_msg=r.message_id)
+            await db.update_task(job.task_id, extra=json.dumps(x, ensure_ascii=False))
+        await self._tr_handoff(job)
+
+    async def _tr_handoff(self, job: Job) -> None:
+        """移交转写队列（一次只转一个）。"""
+        x = job.extra
+        lang = x["lang"]
         job.lane = "tr"
         log.info("task=%s 移交转写队列", job.task_id)
         await db.update_task(job.task_id, lane="tr", state="pending")
@@ -565,22 +599,27 @@ class Runner:
         那一句可能只转了一半，重转一遍接缝最干净。
         """
         x = job.extra
-        why = transcribe.unavailable()
+        is_file = bool(x.get("file"))
+        why = transcribe.unavailable(need_ytdlp=not is_file)
         if why:
             raise transcribe.TranscribeError(why)
-        lo, hi = x["lo"], x["hi"]
         model = CFG.whisper_model
         CFG.tmp_dir.mkdir(parents=True, exist_ok=True)
-        # 音频是整段下载（见 transcribe.py 开头），按 160 kbps 的上限估体积
-        need = int((x.get("duration") or hi) * transcribe.AUDIO_BPS_EST * CFG.disk_headroom)
+        if is_file:
+            need = int(x["file"].get("size") or 0) * CFG.disk_headroom
+        else:
+            # 音频是整段下载（见 transcribe.py 开头），按 160 kbps 的上限估体积
+            need = int((x.get("duration") or x["hi"]) * transcribe.AUDIO_BPS_EST
+                       * CFG.disk_headroom)
         free = shutil.disk_usage(CFG.tmp_dir).free
         if free < need:
             raise transcribe.TranscribeError(
                 f"磁盘空间不足：音频约需 {streamer.human_size(need)}，"
                 f"{CFG.tmp_dir} 只剩 {streamer.human_size(free)}。")
 
+        lo, hi = x.get("lo", 0), x.get("hi", 0)     # 发来的文件下载后才知道
         done = [tuple(c) for c in x.get("cues") or []]
-        start = done.pop()[0] if done else lo
+        start = lo
         secs = float(x.get("secs") or 0)
         t0: Optional[float] = None
         saving: list[asyncio.Task] = []
@@ -602,14 +641,25 @@ class Runner:
                 last_save = time.monotonic()
                 saving.append(self._keep(db.update_task(job.task_id, extra=snapshot())))
 
+        def dl_progress(d, t) -> None:
+            stallguard.touch()
+            self._tr_progress(job, "正在下载音频", d / t if t else 0,
+                              f"{streamer.human_size(d)}/{streamer.human_size(t)}" if t else "")
+
         try:
             await self._say(job, "正在下载音频…")
-            audio = await transcribe.fetch_audio(
-                x["url"], base.with_name(base.name + ".audio"),
-                lambda d, t: self._tr_progress(
-                    job, "正在下载音频", d / t if t else 0,
-                    f"{streamer.human_size(d)}/{streamer.human_size(t)}" if t else ""))
+            if is_file:
+                audio = await self._tr_fetch_file(job, base.with_name(base.name + ".audio.part"),
+                                                  dl_progress)
+                lo, hi = transcribe.check_length(
+                    await transcribe.probe_duration(audio), x["start"], x["end"],
+                    CFG.transcribe_max_minutes, what_all="音频")
+                x.update(lo=lo, hi=hi)
+            else:
+                audio = await transcribe.fetch_audio(
+                    x["url"], base.with_name(base.name + ".audio"), dl_progress)
             await db.update_task(job.task_id, tmp_path=str(audio))
+            start = done.pop()[0] if done else lo
             log.info("task=%s 音频 %s（%s），Whisper %s 从 %s 转到 %s%s", job.task_id,
                      audio.suffix, streamer.human_size(audio.stat().st_size), model,
                      transcribe.fmt_clock(start), transcribe.fmt_clock(hi),
@@ -643,6 +693,25 @@ class Runner:
         x.pop("cues", None)
         await db.update_task(job.task_id, extra=json.dumps(x, ensure_ascii=False))
         await self._tr_done(job)
+        f = x.get("file") or {}
+        if f.get("relay_msg"):
+            # 中转频道里那份音频只是给 user 账号下载用的，转完就删
+            try:
+                await self.bot.delete_message(f["relay"], f["relay_msg"])
+            except Exception as e:  # noqa: BLE001
+                log.info("task=%s 中转频道里的音频没删掉: %s", job.task_id, e)
+
+    async def _tr_fetch_file(self, job: Job, path, on_progress) -> Any:
+        """用 user 账号从中转频道下载发来的音频（没有 bot 的 20 MB 限制）。"""
+        f = job.extra["file"]
+        suid = acl.session_user(job.owner_id)
+        client = await POOL.acquire(suid)
+        async with POOL.using(suid):
+            msg = await client.get_messages(f["relay"], ids=f["relay_msg"])
+            if not msg or not msg.media:
+                raise transcribe.TranscribeError("中转频道里的那份音频不见了，请重新发送文件。")
+            await client.download_media(msg, file=str(path), progress_callback=on_progress)
+        return path
 
     def _tr_progress(self, job: Job, phase: str, frac: float, detail: str = "") -> None:
         """转写的进度条，节流同 _progress。"""

@@ -155,10 +155,15 @@ def parse_request(text: str) -> Optional[TrRequest]:
         raise TrParseError("tr 暂不支持这个网站，目前只认 YouTube（youtube.com / youtu.be）"
                            "和 Twitch 回放（twitch.tv/videos/…）。")
 
+    lang, start, end = _parse_opts([t for k, t in enumerate(toks)
+                                    if k != i and t != urls[0]])
+    return TrRequest(url, lang, start, end)
+
+
+def _parse_opts(toks: list[str]) -> tuple[str, Optional[int], Optional[int]]:
+    """tr 后面的可选项：一个时间段、一种语言。看不懂的词抛 TrParseError。"""
     lang = start = end = None
-    for k, tok in enumerate(toks):
-        if k == i or tok == urls[0]:
-            continue
+    for tok in toks:
         rng = _RANGE.match(tok)
         if rng:
             if start is not None:
@@ -175,11 +180,65 @@ def parse_request(text: str) -> Optional[TrRequest]:
             continue
         raise TrParseError(f"tr 后面的 <code>{html.escape(tok)}</code> 看不懂。\n\n"
                            + TR_USAGE + "\n\n时间写成 分:秒 或 时:分:秒，语言用两个字母的代码。")
-    return TrRequest(url, lang or DEFAULT_LANG, start, end)
+    return lang or DEFAULT_LANG, start, end
+
+
+# ------------------------------------------------------------------ 发来的音频文件
+
+# 不看 mime 也认的扩展名（有的客户端把 mp3 当成 application/octet-stream 发）
+AUDIO_EXTS = frozenset("""mp3 m4a m4b aac ogg oga opus wav flac wma webm weba mka amr 3gp
+mp4 m4v mkv mov avi""".split())
+
+
+def media_info(m: Any) -> Optional[dict]:
+    """消息里能转写的音视频：音乐、语音、视频、圆形视频、音视频类的文件。
+
+    返回 {"name", "size", "duration"}（duration 可能是 None）；别的返回 None。
+    """
+    for kind in ("audio", "voice", "video", "video_note", "document"):
+        obj = getattr(m, kind, None)
+        if not obj:
+            continue
+        name = getattr(obj, "file_name", None) or ""
+        if kind == "document":
+            mime = (getattr(obj, "mime_type", None) or "").lower()
+            ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+            if not (mime.startswith(("audio/", "video/")) or ext in AUDIO_EXTS):
+                return None
+        if not name:
+            name = getattr(obj, "title", None) or kind
+        return {"name": name, "size": getattr(obj, "file_size", None) or 0,
+                "duration": getattr(obj, "duration", None) or None}
+    return None
+
+
+def parse_file_request(text: str) -> Optional[TrRequest]:
+    """音频文件的说明（或回复音频的那条消息）是不是 tr 指令。
+
+    第一个词必须是 tr，后面只能跟时间段、语言：`tr`、`tr en`、`tr 2:00-5:00`。
+    不以 tr 开头的普通说明返回 None（照旧进 /pack 收集箱）。
+    """
+    toks = (text or "").split()
+    if not toks or not _TR_TOKEN.match(toks[0]):
+        return None
+    if any(looks_like_url(t) for t in toks):
+        return None
+    return TrRequest("", *_parse_opts(toks[1:]))
+
+
+def file_extra(req: TrRequest, chat_id: int, msg_id: int, info: dict) -> dict:
+    """发来的文件 → 落库的任务参数。没有平台字幕可言，只走 Whisper。"""
+    name = info["name"]
+    stem = name.rsplit(".", 1)[0] if "." in name else name
+    return {"kind": "tr", "url": "", "lang": req.lang, "start": req.start, "end": req.end,
+            "mode": "whisper", "title": stem or "audio", "site": "audio",
+            "file": {"chat": chat_id, "msg": msg_id, "size": int(info.get("size") or 0),
+                     "duration": info.get("duration")}}
 
 
 def check_length(duration: Optional[float], start: Optional[int],
-                 end: Optional[int], max_minutes: int) -> tuple[int, int]:
+                 end: Optional[int], max_minutes: int,
+                 what_all: str = "视频") -> tuple[int, int]:
     """核对时长，返回实际要处理的 (开始, 结束) 秒。不行就抛 TranscribeError。
 
     上限管的是「要转写多长」：不带时间段时是整个视频，带时间段时是那一段。
@@ -189,13 +248,13 @@ def check_length(duration: Optional[float], start: Optional[int],
     duration = int(duration)
     if start is not None:
         if start >= duration:
-            raise TranscribeError(f"视频只有 {fmt_clock(duration)}，"
+            raise TranscribeError(f"{what_all}只有 {fmt_clock(duration)}，"
                                   f"时间段从 {fmt_clock(start)} 开始超出了。")
         lo, hi = start, min(end or duration, duration)
     else:
         lo, hi = 0, duration
     if max_minutes > 0 and hi - lo > max_minutes * 60:
-        what = "这一段" if start is not None else "视频"
+        what = "这一段" if start is not None else what_all
         raise TranscribeError(
             f"{what}有 {fmt_clock(hi - lo)}，超过上限 {max_minutes} 分钟。"
             f"加个时间段只转其中一部分，例如 <code>tr 12:30-18:00</code>"
@@ -361,11 +420,11 @@ def file_stem(title: str, start: Optional[int], end: Optional[int]) -> str:
     return stem
 
 
-def unavailable(need_whisper: bool = True) -> Optional[str]:
+def unavailable(need_whisper: bool = True, need_ytdlp: bool = True) -> Optional[str]:
     """功能没装好时返回给用户的话；装好了返回 None。"""
     if not CFG.transcribe:
         return NOT_INSTALLED
-    mods = ["yt_dlp"] + (["faster_whisper"] if need_whisper else [])
+    mods = (["yt_dlp"] if need_ytdlp else []) + (["faster_whisper"] if need_whisper else [])
     if any(importlib.util.find_spec(m) is None for m in mods):
         return NOT_INSTALLED
     return None
@@ -559,6 +618,21 @@ async def run_whisper(audio: Path, lang: str, start: float, end: float,
     if code != 0:
         raise TranscribeError(explain_whisper(code, tail))
     return got
+
+
+async def probe_duration(audio: Path) -> float:
+    """发来的文件有多长（秒）。在子进程里用 PyAV 读，bot 进程不加载 av。"""
+    code, tail = await run([sys.executable, str(WORKER), "--probe", "--audio", str(audio),
+                            "--dir", str(CFG.whisper_dir)], timeout=300)
+    for l in tail:
+        if code == 0 and l.startswith("D "):
+            try:
+                return float(l[2:])
+            except ValueError:
+                break
+    errs = [l[2:] for l in tail if l.startswith("E ")]
+    raise TranscribeError("读不出这个文件里的音频（不是音视频文件，或者文件损坏）"
+                          + (f"：{html.escape(errs[-1][:200])}" if errs else "。"))
 
 
 def explain_whisper(code: int, tail: list[str]) -> str:

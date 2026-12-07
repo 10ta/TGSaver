@@ -9,6 +9,7 @@
     whisper_job.py --audio a.webm --model small --dir models \\
                    --threads 1 --lang fr --start 750 --end 1080
     whisper_job.py --download --model small --dir models      # init.sh 预下载模型
+    whisper_job.py --probe --audio a.mp3 --dir models         # 只报时长（D <秒>）
 
 stdout 协议（一行一条）：
     D <秒>                     解码出来的音频长度
@@ -80,6 +81,23 @@ def decode_section(path: str, start: float = 0.0, end: float | None = None):
     return audio
 
 
+def probe(path: str) -> float:
+    """文件里第一条音轨有多长（秒）。容器里没写时长的，逐包读到最后。"""
+    import av
+
+    with av.open(path, mode="r") as c:
+        st = c.streams.audio[0]
+        if st.duration and st.time_base:
+            return float(st.duration * st.time_base)
+        if c.duration:
+            return c.duration / 1_000_000
+        last = 0.0
+        for packet in c.demux(st):
+            if packet.pts is not None and packet.time_base:
+                last = max(last, float((packet.pts + (packet.duration or 0)) * packet.time_base))
+        return last
+
+
 def load_model(name: str, root: str, threads: int):
     from faster_whisper import WhisperModel
 
@@ -101,7 +119,12 @@ def main() -> int:
     ap.add_argument("--start", type=float, default=0.0)
     ap.add_argument("--end", type=float, default=None)
     ap.add_argument("--download", action="store_true")
+    ap.add_argument("--probe", action="store_true")
     a = ap.parse_args()
+
+    if a.probe:
+        say("D", f"{probe(a.audio):.1f}")
+        return 0
 
     # 让同机的代理、网站等服务优先：CPU 紧张时先让给它们
     try:
