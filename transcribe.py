@@ -88,12 +88,16 @@ class TrRequest:
     lang: str = DEFAULT_LANG
     start: Optional[int] = None          # 秒；None 表示整段
     end: Optional[int] = None
+    multi: bool = False                  # 模式 1：外语句原文放顶部（tr multi）
 
     def to_extra(self, mode: str) -> dict:
         """随任务落库的参数（tasks.extra），重启后照样知道要做什么。"""
+        mode = mode if mode in MODES else "both"
+        if self.multi and mode == "subs":
+            mode = "both"                # 写了 multi 就是要 Whisper
         return {"kind": "tr", "url": self.url, "lang": self.lang,
-                "start": self.start, "end": self.end,
-                "mode": mode if mode in MODES else "both"}
+                "start": self.start, "end": self.end, "mode": mode,
+                "multi": self.multi}
 
 
 def looks_like_url(tok: str) -> bool:
@@ -131,7 +135,8 @@ def fmt_clock(sec: float) -> str:
 TR_USAGE = (
     "<code>链接 tr</code>  整段，法语\n"
     "<code>链接 tr 12:30-18:00</code>  只要这一段\n"
-    "<code>链接 tr en</code>  指定语言（默认 fr）")
+    "<code>链接 tr en</code>  指定语言（默认 fr）\n"
+    "<code>链接 tr multi</code>  多语：外语句的原文显示在顶部")
 
 
 def parse_request(text: str) -> Optional[TrRequest]:
@@ -155,15 +160,18 @@ def parse_request(text: str) -> Optional[TrRequest]:
         raise TrParseError("tr 暂不支持这个网站，目前只认 YouTube（youtube.com / youtu.be）"
                            "和 Twitch 回放（twitch.tv/videos/…）。")
 
-    lang, start, end = _parse_opts([t for k, t in enumerate(toks)
-                                    if k != i and t != urls[0]])
-    return TrRequest(url, lang, start, end)
+    return TrRequest(url, *_parse_opts([t for k, t in enumerate(toks)
+                                        if k != i and t != urls[0]]))
 
 
-def _parse_opts(toks: list[str]) -> tuple[str, Optional[int], Optional[int]]:
-    """tr 后面的可选项：一个时间段、一种语言。看不懂的词抛 TrParseError。"""
+def _parse_opts(toks: list[str]) -> tuple[str, Optional[int], Optional[int], bool]:
+    """tr 后面的可选项：一个时间段、一种语言、multi。看不懂的词抛 TrParseError。"""
     lang = start = end = None
+    multi = False
     for tok in toks:
+        if tok.lower() == "multi":
+            multi = True
+            continue
         rng = _RANGE.match(tok)
         if rng:
             if start is not None:
@@ -180,7 +188,7 @@ def _parse_opts(toks: list[str]) -> tuple[str, Optional[int], Optional[int]]:
             continue
         raise TrParseError(f"tr 后面的 <code>{html.escape(tok)}</code> 看不懂。\n\n"
                            + TR_USAGE + "\n\n时间写成 分:秒 或 时:分:秒，语言用两个字母的代码。")
-    return lang or DEFAULT_LANG, start, end
+    return lang or DEFAULT_LANG, start, end, multi
 
 
 # ------------------------------------------------------------------ 发来的音频文件
@@ -231,7 +239,7 @@ def file_extra(req: TrRequest, chat_id: int, msg_id: int, info: dict) -> dict:
     name = info["name"]
     stem = name.rsplit(".", 1)[0] if "." in name else name
     return {"kind": "tr", "url": "", "lang": req.lang, "start": req.start, "end": req.end,
-            "mode": "whisper", "title": stem or "audio", "site": "audio",
+            "mode": "whisper", "multi": req.multi, "title": stem or "audio", "site": "audio",
             "file": {"chat": chat_id, "msg": msg_id, "size": int(info.get("size") or 0),
                      "duration": info.get("duration")}}
 
@@ -297,7 +305,9 @@ def pick_subs(info: dict, lang: str) -> Optional[tuple[str, bool]]:
 
 # ------------------------------------------------------------------ 字幕格式
 
-Cue = tuple[float, float, str]          # (开始秒, 结束秒, 文字)
+# (开始秒, 结束秒, 文字)；多语模式的外语句多两项：
+# (开始秒, 结束秒, 下方译文（可能为空）, 外语代码, 上方原文)
+Cue = tuple
 
 
 def srt_time(t: float) -> str:
@@ -308,21 +318,45 @@ def srt_time(t: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
+TOP = "{\\an8}"          # 大多数播放器（VLC、mpv、PotPlayer）认这个标记：显示在顶部
+
+
 def to_srt(cues: list[Cue]) -> str:
+    """转成 srt。外语句（5 元组）出两条同时间的：顶部 {\\an8}[EN] 原文，下方译文（有才出）。"""
     out, n = [], 0
-    for st, en, text in cues:
-        text = text.strip()
-        if not text:
-            continue
+
+    def add(st: float, en: float, text: str) -> None:
+        nonlocal n
         n += 1
         en = max(en, st + 0.01)
         out.append(f"{n}\n{srt_time(st)} --> {srt_time(en)}\n{text}\n")
+
+    for c in cues:
+        st, en, text = c[0], c[1], (c[2] or "").strip()
+        if len(c) >= 5:
+            orig = (c[4] or "").strip()
+            if orig:
+                add(st, en, f"{TOP}[{str(c[3]).upper()}] {orig}")
+        if text:
+            add(st, en, text)
     return "\n".join(out)
+
+
+def foreign_summary(cues: list[Cue]) -> str:
+    """多语模式的说明：外语 3 句（en×2, es×1）；一句外语都没有时是「外语 0 句」。"""
+    counts: dict[str, int] = {}
+    for c in cues:
+        if len(c) >= 5:
+            counts[c[3]] = counts.get(c[3], 0) + 1
+    if not counts:
+        return "外语 0 句"
+    parts = ", ".join(f"{k}×{v}" for k, v in sorted(counts.items(), key=lambda kv: -kv[1]))
+    return f"外语 {sum(counts.values())} 句（{parts}）"
 
 
 def shift(cues: list[Cue], offset: float) -> list[Cue]:
     """加回起始偏移：只转了一段时，时间轴要和原视频对得上。"""
-    return [(st + offset, en + offset, t) for st, en, t in cues]
+    return [(c[0] + offset, c[1] + offset, *c[2:]) for c in cues]
 
 
 def clip(cues: list[Cue], start: Optional[float], end: Optional[float]) -> list[Cue]:
@@ -588,11 +622,12 @@ async def fetch_audio(url: str, base: Path,
 
 
 async def run_whisper(audio: Path, lang: str, start: float, end: float,
-                      on_cue: Callable[[Cue], None]) -> list[Cue]:
+                      on_cue: Callable[[Cue], None], multi: bool = False) -> list[Cue]:
     """在子进程里转写 [start, end) 这一段，返回已加回偏移的字幕条目。
 
     转出一句就回调一句 on_cue（已加回偏移）：调用方据此显示进度、存断点。
     子进程中途失败或被杀时，已经回调过的那些仍然有效，可以从断点接着转。
+    multi：多语模式，外语句是 5 元组（见 Cue）。
     """
     span = max(1.0, end - start)
     got: list[Cue] = []
@@ -601,20 +636,22 @@ async def run_whisper(audio: Path, lang: str, start: float, end: float,
         if not l.startswith("S "):
             return
         try:
-            s, e, text = json.loads(l[2:])
-        except (ValueError, TypeError):
+            v = json.loads(l[2:])
+            s, e, text = v[:3]
+            extra = (str(v[3]), str(v[4])) if len(v) >= 5 else ()
+            cue = (start + float(s), start + float(e), str(text), *extra)
+        except (ValueError, TypeError, IndexError):
             return
-        cue = (start + float(s), start + float(e), str(text))
         got.append(cue)
         on_cue(cue)
 
     cmd = [sys.executable, str(WORKER), "--audio", str(audio),
            "--model", CFG.whisper_model, "--dir", str(CFG.whisper_dir),
            "--threads", str(CFG.whisper_threads), "--lang", lang,
-           "--start", f"{start:.3f}", "--end", f"{end:.3f}"]
-    # 硬超时：正常情况下进度一直在走；这只防子进程彻底卡死
+           "--start", f"{start:.3f}", "--end", f"{end:.3f}"] + (["--multi"] if multi else [])
+    # 硬超时：正常情况下进度一直在走；这只防子进程彻底卡死。多语每句多跑语言识别，放宽一倍
     code, tail = await run(cmd, on_line=line, heartbeat=30,
-                           timeout=600 + 6 * span)
+                           timeout=(600 + 6 * span) * (2 if multi else 1))
     if code != 0:
         raise TranscribeError(explain_whisper(code, tail))
     return got

@@ -213,7 +213,7 @@ async def test_step2_file(runner, monkeypatch, tmp_path):
         assert audio.is_file()
         return 300.0
 
-    async def run_whisper(audio, lang, lo, hi, on_cue):
+    async def run_whisper(audio, lang, lo, hi, on_cue, **kw):
         assert (lang, lo, hi) == ("fr", 60, 120)
         on_cue((60.0, 62.0, "Bonjour"))
         return []

@@ -14,6 +14,9 @@
 stdout 协议（一行一条）：
     D <秒>                     解码出来的音频长度
     S [开始, 结束, "文字"]      转出一句就吐一句（JSON），时间相对于 --start
+    S [开始, 结束, "译文", "en", "原文"]
+                               --multi 时的外语句：原文放顶部；目标语言是 en 时
+                               下方是 Whisper 的英语译文，否则译文为空串
     E <说明>                   出错原因（随后以非 0 退出）
 结果不落文件：父进程边收边存断点，被打断（重启服务）后从最后一句接着转。
 """
@@ -25,6 +28,8 @@ import os
 import sys
 
 SR = 16000
+MIN_LID = 1.5          # 短于这么多秒的句子不做语言识别（太短判不准），当目标语言
+LID_THRESHOLD = 0.7    # 识别出的外语概率要到这么高才算外语句
 
 
 def say(tag: str, text: str) -> None:
@@ -98,6 +103,33 @@ def probe(path: str) -> float:
         return last
 
 
+def _text(model, clip, **kw) -> str:
+    segs, _ = model.transcribe(clip, condition_on_previous_text=False, **kw)
+    return " ".join(x.text.strip() for x in segs).strip()
+
+
+def label_segments(model, audio, segments, lang: str, emit) -> None:
+    """多语模式：逐句判断语言，外语句改用原文（顶部）+ 译文（下方）。
+
+    第一遍锁定了目标语言，Whisper 遇到外语会硬转成目标语言（乱翻），所以：
+    每句（够长的）取它那段音频，用同一个模型做语言识别；确定是外语的，
+    按那种语言重新转出原文；目标语言是英语时再用 translate 出英语译文，
+    其他目标语言 Whisper 翻不了，译文留空。
+    emit(段落列表) 收到 [开始, 结束, 文字] 或 [开始, 结束, 译文, 外语, 原文]。
+    """
+    for s in segments:
+        row = [round(s.start, 3), round(s.end, 3), s.text.strip()]
+        if s.end - s.start >= MIN_LID:
+            clip = audio[int(s.start * SR): int(s.end * SR)]
+            lid, prob, _ = model.detect_language(audio=clip)
+            if lid != lang and prob >= LID_THRESHOLD:
+                orig = _text(model, clip, language=lid)
+                if orig:
+                    tr = _text(model, clip, task="translate") if lang == "en" else ""
+                    row = row[:2] + [tr, lid, orig]
+        emit(row)
+
+
 def load_model(name: str, root: str, threads: int):
     from faster_whisper import WhisperModel
 
@@ -120,6 +152,7 @@ def main() -> int:
     ap.add_argument("--end", type=float, default=None)
     ap.add_argument("--download", action="store_true")
     ap.add_argument("--probe", action="store_true")
+    ap.add_argument("--multi", action="store_true")
     a = ap.parse_args()
 
     if a.probe:
@@ -144,9 +177,12 @@ def main() -> int:
     say("D", f"{audio.size / SR:.1f}")
     model = load_model(a.model, a.dir, a.threads)
     segments, _info = model.transcribe(audio, language=a.lang, vad_filter=True)
-    for s in segments:
-        say("S", json.dumps([round(s.start, 3), round(s.end, 3), s.text.strip()],
-                            ensure_ascii=False))
+    emit = lambda row: say("S", json.dumps(row, ensure_ascii=False))  # noqa: E731
+    if a.multi:
+        label_segments(model, audio, segments, a.lang, emit)
+    else:
+        for s in segments:
+            emit([round(s.start, 3), round(s.end, 3), s.text.strip()])
     return 0
 
 

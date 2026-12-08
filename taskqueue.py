@@ -671,7 +671,8 @@ class Runner:
             else:
                 await self._say(job, phase + "…")
             t0 = time.monotonic()
-            await transcribe.run_whisper(audio, x["lang"], start, hi, on_cue)
+            await transcribe.run_whisper(audio, x["lang"], start, hi, on_cue,
+                                         multi=bool(x.get("multi")))
         finally:
             transcribe.cleanup(base)
             if saving:
@@ -684,11 +685,15 @@ class Runner:
         if not cues:
             raise transcribe.TranscribeError("Whisper 没有识别出任何语音（这一段像是没有人声）。")
         log.info("task=%s Whisper %s 转写 %ss 音频用时 %.0fs", job.task_id, model, hi - lo, secs)
-        name = f"{transcribe.file_stem(x['title'], x['start'], hi)}.whisper-{model}.srt"
+        multi = bool(x.get("multi"))
+        name = (f"{transcribe.file_stem(x['title'], x['start'], hi)}.whisper-{model}"
+                + (".multi" if multi else "") + ".srt")
         await self._tr_send(
             job, name, transcribe.to_srt(cues),
             f"🎧 Whisper {model} · {x['lang']} · 音频 {transcribe.fmt_clock(hi - lo)}"
-            f" · 用时 {transcribe.fmt_clock(secs)}" + self._tr_where(x))
+            f" · 用时 {transcribe.fmt_clock(secs)}"
+            + (f"\n🌐 多语：{transcribe.foreign_summary(cues)}" if multi else "")
+            + self._tr_where(x))
         # 发出去了，断点用不着了，别让几百句字幕一直躺在库里
         x.pop("cues", None)
         await db.update_task(job.task_id, extra=json.dumps(x, ensure_ascii=False))

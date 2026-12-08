@@ -116,7 +116,8 @@ def test_parse_together_with_fw(text, fw, want):
 def test_to_extra_roundtrip():
     r = tr.parse_request(f"{YT} tr 1:00-2:00 en")
     x = r.to_extra("subs")
-    assert x == {"kind": "tr", "url": YT, "lang": "en", "start": 60, "end": 120, "mode": "subs"}
+    assert x == {"kind": "tr", "url": YT, "lang": "en", "start": 60, "end": 120, "mode": "subs",
+                 "multi": False}
     assert json.loads(json.dumps(x)) == x
     assert r.to_extra("garbage")["mode"] == "both"
 
@@ -650,7 +651,7 @@ async def test_step2_whisper(runner, monkeypatch, tmp_path):
         f.write_bytes(b"x")
         return f
 
-    async def run_whisper(audio, lang, lo, hi, on_cue):
+    async def run_whisper(audio, lang, lo, hi, on_cue, **kw):
         assert (lang, lo, hi) == ("fr", 750, 1080)
         assert audio.is_file()
         on_cue((750.0, 752.0, "Bonjour"))
@@ -685,7 +686,7 @@ async def test_step2_checkpoint_saved_when_interrupted(runner, monkeypatch, tmp_
     """重启服务（取消）时，已经转出来的句子要存进库里。"""
     job = _resumable_job()
 
-    async def run_whisper(audio, lang, lo, hi, on_cue):
+    async def run_whisper(audio, lang, lo, hi, on_cue, **kw):
         on_cue((0.0, 2.0, "un"))
         on_cue((2.0, 4.0, "deux"))
         await asyncio.Event().wait()
@@ -708,7 +709,7 @@ async def test_step2_checkpoint_saved_periodically(runner, monkeypatch):
     monkeypatch.setattr(Runner, "TR_CHECKPOINT", 0)
     seen_mid = []
 
-    async def run_whisper(audio, lang, lo, hi, on_cue):
+    async def run_whisper(audio, lang, lo, hi, on_cue, **kw):
         on_cue((0.0, 2.0, "un"))
         await asyncio.sleep(0.01)
         seen_mid.append(json.loads(runner.db[5]["extra"])["cues"])
@@ -726,7 +727,7 @@ async def test_step2_resumes_from_checkpoint(runner, monkeypatch):
     job.extra.update(cues=[[0.0, 2.0, "un"], [2.0, 4.0, "deux"], [4.0, 5.0, "tr"]], secs=30)
     calls = []
 
-    async def run_whisper(audio, lang, lo, hi, on_cue):
+    async def run_whisper(audio, lang, lo, hi, on_cue, **kw):
         calls.append((lo, hi))
         for c in [(4.0, 6.0, "trois"), (6.0, 600.0, "fin")]:
             on_cue(c)
@@ -763,7 +764,7 @@ async def test_step2_cleans_up_when_killed(runner, monkeypatch, tmp_path):
         f.write_bytes(b"x")
         return f
 
-    async def run_whisper(*a):
+    async def run_whisper(*a, **kw):
         await asyncio.Event().wait()
 
     monkeypatch.setattr(tr, "fetch_audio", fetch_audio)

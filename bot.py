@@ -149,6 +149,9 @@ YouTube / Twitch 回放链接后面加 <code>tr</code>，回带时间轴的字�
 <code>youtu.be/XXXX tr</code>  整段，法语
 <code>youtu.be/XXXX tr 12:30-18:00</code>  只要这一段
 <code>youtu.be/XXXX tr en</code>  指定语言（默认 fr）
+<code>youtu.be/XXXX tr multi</code>  多语：外语句的原文显示在顶部（{{\\an8}}），
+  下方照旧是目标语言；目标语言是 en 时外语句下方有英语译文，否则只显示原文。
+  逐句识别语言，比单语慢三到六成；WHISPER_MODEL 用 small 比 base 准。
 
 先回平台字幕（几秒），再回 Whisper 转写（看长度，几分钟到几十分钟）。
 在 /setting 的「转写方式」里可以只要其中一种。只取字幕和音频，不存视频。
@@ -816,7 +819,7 @@ async def do_transcribe(m: Message, req: "transcribe.TrRequest",
         await m.reply(transcribe.OWNER_ONLY)
         return
     p = await prefs.get(uid)
-    why = transcribe.unavailable(need_whisper=p.tr_mode != "subs")
+    why = transcribe.unavailable(need_whisper=p.tr_mode != "subs" or req.multi)
     if why:
         await m.reply(why)
         return
