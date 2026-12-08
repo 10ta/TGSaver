@@ -23,6 +23,7 @@ _LAZY_MODELS = lowmem.install()
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramNetworkError
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import Message
 from telethon import utils
@@ -913,19 +914,61 @@ async def _allowed(m: Message) -> bool:
 
 
 async def main() -> None:
-    global RUNNER
-
     log.info("aiogram 模型%s", "按需构建" if _LAZY_MODELS
              else "全部预先构建（AIOGRAM_EAGER=1 或 lowmem 未生效）")
 
     await db.init()
+    bot = Bot(CFG.bot_token,
+              default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    # 无论怎么退出（启动失败、sys.exit、收到信号）都要收尾。
+    # 尤其是数据库：aiosqlite 的线程不是守护线程，不关的话异常抛出来以后
+    # 解释器会一直等它，进程卡住不退出，systemd 以为还活着，也就不会重启。
+    try:
+        await _serve(bot)
+    finally:
+        await _shutdown(bot)
+
+
+STARTUP_TRIES = 7       # 启动时连 Telegram：2+4+8+16+30+30 秒，共约 1.5 分钟
+
+
+async def _get_me(bot: Bot):
+    """启动时的第一个请求。网络偶尔断一下（WARP 出口自愈等）别直接崩掉。"""
+    delay = 2
+    for attempt in range(1, STARTUP_TRIES + 1):
+        try:
+            return await bot.get_me()
+        except TelegramNetworkError as e:
+            if attempt == STARTUP_TRIES:
+                raise
+            log.warning("连不上 Telegram（%s），%ds 后重试（%d/%d）",
+                        e, delay, attempt, STARTUP_TRIES - 1)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 30)
+
+
+async def _shutdown(bot: Bot) -> None:
+    """逐项关闭；某一项出错不影响后面的，尤其不能漏了关数据库。"""
+    steps = [("任务队列", RUNNER.stop if RUNNER is not None else None),
+             ("推文会话", tweet.close), ("登录会话", POOL.stop),
+             ("数据库", db.close), ("bot 会话", bot.session.close)]
+    for name, step in steps:
+        if step is None:
+            continue
+        try:
+            await step()
+        except Exception:  # noqa: BLE001
+            log.exception("收尾：关闭%s失败", name)
+
+
+async def _serve(bot: Bot) -> None:
+    global RUNNER
+
     n = streamer.clear_tmp_dir()
     if n:
         log.info("清理上次遗留的临时文件 %d 个", n)
 
-    bot = Bot(CFG.bot_token,
-              default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    me = await bot.get_me()
+    me = await _get_me(bot)
     log.info("bot @%s 已就绪", me.username)
 
     await _check_relay(bot)
@@ -955,11 +998,6 @@ async def main() -> None:
     await stop.wait()
     log.info("收到退出信号，正在收尾…")
     poll.cancel()
-    await RUNNER.stop()
-    await tweet.close()
-    await POOL.stop()
-    await db.close()
-    await bot.session.close()
 
 
 async def _check_relay(bot: Bot) -> None:
