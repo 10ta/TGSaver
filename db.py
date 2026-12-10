@@ -63,6 +63,12 @@ CREATE TABLE IF NOT EXISTS tasks (
 
 CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks(state, lane, id);
 CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner_id, state);
+
+-- 零散的键值，比如 e-hentai 图库 → 图库频道里的封面帖和 zip（同一个图库再发秒回）
+CREATE TABLE IF NOT EXISTS kv (
+    k TEXT PRIMARY KEY,
+    v TEXT NOT NULL
+);
 """
 
 _db: Optional[aiosqlite.Connection] = None
@@ -345,3 +351,20 @@ async def traffic_by_path() -> dict[str, int]:
     r = await cur.fetchone()
     return {"direct": r["direct"] or 0, "moved": r["moved"] or 0,
             "bytes": r["bytes"] or 0}
+
+
+async def kv_get(key: str) -> Optional[str]:
+    cur = await conn().execute("SELECT v FROM kv WHERE k=?", (key,))
+    r = await cur.fetchone()
+    return r["v"] if r else None
+
+
+async def kv_set(key: str, value: Optional[str]) -> None:
+    """value 为 None 时删掉这个键。"""
+    if value is None:
+        await conn().execute("DELETE FROM kv WHERE k=?", (key,))
+    else:
+        await conn().execute(
+            "INSERT INTO kv(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+            (key, value))
+    await conn().commit()

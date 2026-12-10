@@ -63,6 +63,13 @@ class Config:
     transcribe_max_minutes: int
     ytdlp_proxy: str
 
+    # e-hentai 图库。EH_CHANNEL（挂了评论群的私有频道）填了才开
+    eh_channel: int
+    eh_cookie: str
+    eh_max_pages: int
+    eh_concurrency: int
+    eh_interval: float
+
 
 CFG = Config(
     api_id=int(_req("API_ID")),
@@ -95,4 +102,10 @@ CFG = Config(
                      or Path(__file__).resolve().parent / "models").expanduser(),
     transcribe_max_minutes=_int("TRANSCRIBE_MAX_MINUTES", 30),
     ytdlp_proxy=os.getenv("YTDLP_PROXY", "").strip(),
+    eh_channel=int(os.getenv("EH_CHANNEL", "").strip() or 0),
+    eh_cookie=os.getenv("EH_COOKIE", "").strip(),
+    eh_max_pages=_int("EH_MAX_PAGES", 500),
+    eh_concurrency=max(1, _int("EH_CONCURRENCY", 3)),
+    # 两次读 e-hentai 网页之间至少隔这么多秒：翻得太快会被临时封 IP
+    eh_interval=_float("EH_INTERVAL", 1.0),
 )

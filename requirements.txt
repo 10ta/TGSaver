@@ -7,3 +7,5 @@ cryptography>=42.0
 python-dotenv>=1.0
 # 推文媒体下载直接用到；本来也是 aiogram 的依赖，这里写明
 aiohttp>=3.9
+# e-hentai 图库：读图片尺寸、把 webp / 超大图转成能当照片发的 JPEG
+Pillow>=10

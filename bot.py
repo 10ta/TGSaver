@@ -25,13 +25,14 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramNetworkError
 from aiogram.filters import Command, CommandObject, CommandStart
-from aiogram.types import Message
+from aiogram.types import CallbackQuery, Message
 from telethon import utils
 from telethon.tl.types import MessageService
 
 import acl
 import admin
 import db
+import ehentai
 import forward
 import menu
 import pack
@@ -165,11 +166,29 @@ YouTube / Twitch 回放链接后面加 <code>tr</code>，回带时间轴的字�
 """
 
 
+EH_HELP = """<b>⑧ e-hentai 图库（机主）</b>
+直接发图库链接：
+
+<code>e-hentai.org/g/1234567/0123456789/</code>
+<code>exhentai.org/g/1234567/0123456789/</code>  要先在 .env 填 EH_COOKIE
+
+图片发进图库频道那条封面帖的评论区（简介、每 10 页一个相册、zip），
+这里回两条：① 封面，标题 + 作者 / 原作 / 角色等 #标签，按钮是评分、收藏、
+「浏览」（直达评论区）和原始链接；② 全部图片打包的 zip（原图要填 EH_COOKIE，
+没填时是 1280px 缩小图，说明里会写）。同一个图库再发一次秒回。
+可以和 <code>fw</code> 一起用（去向只收到封面和 zip）。
+
+"""
+
+
 def help_text(user_id: int) -> str:
+    text = HELP
     if acl.is_owner(user_id) and CFG.transcribe:
-        return HELP.replace("<b>命令</b>", TR_HELP.format(
+        text = text.replace("<b>命令</b>", TR_HELP.format(
             max=CFG.transcribe_max_minutes) + "<b>命令</b>", 1)
-    return HELP
+    if acl.is_owner(user_id) and ehentai.unavailable() is None:
+        text = text.replace("<b>命令</b>", EH_HELP + "<b>命令</b>", 1)
+    return text
 
 
 @router.message(CommandStart())
@@ -746,6 +765,15 @@ async def on_text(m: Message) -> None:
             await do_transcribe_file(m, src, file_req, fw_to, fw_bad)
             return
 
+    # e-hentai 图库。处理完把链接从文字里拿掉，剩下的消息 / 推文链接照常处理
+    galleries = ehentai.find_links(text)
+    if galleries:
+        await do_ehentai(m, galleries, fw_to, fw_bad)
+        text = ehentai.strip_links(text)
+        fw_bad = None                   # 已经提示过了
+        if not find_links(text) and not tweet.find_links(text):
+            return
+
     # 抓取判断必须排在 find_links 前面：t.me/some_bot 这种"只有对话名、
     # 没有消息 id"的地址也会被 find_links 抓到，然后在 parse_link 那里
     # 报一句"缺少消息 id"，用户就看不到抓取效果了。
@@ -810,6 +838,30 @@ async def _warn_fw(m: Message, fw_bad: str) -> None:
         f"这次不转发。\n"
         f"去向可以写 <code>mychannel</code>、<code>@mychannel</code>、"
         f"<code>t.me/mychannel</code> 或数字 id。")
+
+
+async def do_ehentai(m: Message, links: list[str], fw_to: Optional[str],
+                     fw_bad: Optional[str]) -> None:
+    """e-hentai / exhentai 图库链接 → 图库频道的封面帖和评论区 + zip。占机主的 EH 配额，只对机主开放。"""
+    uid = m.from_user.id
+    if not acl.is_owner(uid):
+        await m.reply(ehentai.OWNER_ONLY)
+        return
+    if fw_bad:
+        await _warn_fw(m, fw_bad)
+    for link in links:
+        why = ehentai.unavailable(ehentai.parse(link))
+        if why:
+            await m.reply(why)
+            continue
+        await RUNNER.submit(uid, link, m.chat.id, m.message_id, forward_to=fw_to,
+                            extra={"kind": "eh", "url": link})
+
+
+@router.callback_query(F.data.startswith("eh:"))
+async def on_eh_button(q: CallbackQuery) -> None:
+    """图库卡片上的评分 / 收藏按钮：弹一句详情。谁点都行（频道里的读者也会点）。"""
+    await q.answer(ehentai.callback_text(q.data) or None)
 
 
 async def do_transcribe(m: Message, req: "transcribe.TrRequest",
@@ -972,6 +1024,7 @@ async def _serve(bot: Bot) -> None:
     log.info("bot @%s 已就绪", me.username)
 
     await _check_relay(bot)
+    await _check_eh(bot, me.id)
     await menu.setup(bot)
 
     dp = Dispatcher()
@@ -1019,6 +1072,41 @@ async def _check_relay(bot: Bot) -> None:
             CFG.relay_channel_id, e,
         )
         sys.exit(1)
+
+
+async def _check_eh(bot: Bot, bot_id: int) -> None:
+    """EH_CHANNEL 填了就验证：是频道、挂了评论群、bot 在两边都是管理员。
+
+    查出来的评论群记进 ehentai.GROUP。配错直接退出，免得发链接时才发现。
+    （user 账号也要在频道和评论群里，这个等第一次发评论时才查得到。）
+    """
+    if not CFG.eh_channel:
+        return
+    try:
+        if CFG.eh_channel == CFG.relay_channel_id:
+            raise ValueError("EH_CHANNEL 不能和 RELAY_CHANNEL_ID 是同一个频道"
+                             "（挂了评论群，中转的每条消息都会被转进群里）")
+        chat = await bot.get_chat(CFG.eh_channel)
+        if chat.type != "channel":
+            raise ValueError(f"《{chat.title}》不是频道")
+        me = await bot.get_chat_member(chat.id, bot_id)
+        if not (me.status == "creator" or (me.status == "administrator"
+                                           and getattr(me, "can_post_messages", False))):
+            raise ValueError(f"bot 在《{chat.title}》里不是能发帖的管理员")
+        if not chat.linked_chat_id:
+            raise ValueError(f"《{chat.title}》没有挂评论群（频道设置 → 讨论）")
+        group = await bot.get_chat(chat.linked_chat_id)
+        gm = await bot.get_chat_member(group.id, bot_id)
+        if gm.status not in ("administrator", "creator"):
+            raise ValueError(f"bot 在评论群《{group.title}》里不是管理员")
+    except Exception as e:  # noqa: BLE001
+        log.error("图库频道 EH_CHANNEL=%s 配置不对：%s\n"
+                  "要一个私有频道并挂上评论群，bot 和你的账号在两边都是管理员，"
+                  "见 README「e-hentai 图库」。不用这个功能就把 EH_CHANNEL 删掉。",
+                  CFG.eh_channel, e)
+        sys.exit(1)
+    ehentai.GROUP = group.id
+    log.info("图库频道《%s》正常，评论群《%s》", chat.title, group.title)
 
 
 if __name__ == "__main__":

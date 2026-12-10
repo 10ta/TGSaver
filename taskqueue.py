@@ -2,6 +2,7 @@
 
   快通道  可直接 forward 的消息。服务端引用，毫秒级，并发 4，永不积压。
   慢通道  受保护内容，需要搬字节。并发 2，其中落盘路径再受磁盘信号量限制。
+  e-hentai 图库链接直接进慢通道：抓图、发进图库频道的评论区、打包上传，见 _run_eh。
   转写    tr 的 Whisper 那一步。只有 1 个 worker（转写名额 = 1），一次只转一个；
           单独成队，长时间的转写不占慢通道的 worker。tr 的第一步（取信息、
           平台字幕，几秒钟）走慢通道。
@@ -33,6 +34,7 @@ from telethon.errors import FloodWaitError
 import acl
 import assemble
 import db
+import ehentai
 import fetcher
 import forward
 import prefs
@@ -50,8 +52,10 @@ log = logging.getLogger("queue")
 
 # 这些错误是确定性的，重试没有意义
 FATAL = (fetcher.FetchError, ParseError, NoSession, streamer.TransferError,
-         tweet.TweetError, forward.ForwardError, transcribe.TranscribeError)
+         tweet.TweetError, forward.ForwardError, transcribe.TranscribeError,
+         ehentai.EhError)
 
+EH_ALBUM_GAP = 1.5      # 图库评论区里两组图之间歇一下，连发几十个相册容易被限流
 TR_CONCURRENCY = 1      # 转写名额：同一时刻只转一个，CPU 和内存都扛不住两个
 
 # 投递阶段的确定性错误：bot 不在频道里、被踢、频道不存在等。
@@ -167,6 +171,10 @@ class Runner:
             )
             job.lane = r["lane"] or "fast"
             self._queue(job.lane).put_nowait(job)
+        # 图库任务的临时目录跨重启保留，好接着发；已经结束或被终止的任务留下的删掉
+        n = ehentai.sweep_work({r["id"] for r in rows})
+        if n:
+            log.info("清理已结束的图库任务留下的临时目录 %d 个", n)
         if rows:
             n_relayed = sum(1 for r in rows if r["state"] == "relayed")
             log.info("恢复 %d 个未完成任务（其中 %d 个已搬运完，只需重投递）",
@@ -303,6 +311,17 @@ class Runner:
             await self.slow.put(job)
             return task_id
 
+        # e-hentai 图库：要下几十张图再打包上传，直接进慢通道
+        if (extra or {}).get("kind") == "eh":
+            job.lane = "slow"
+            await db.update_task(task_id, lane="slow", extra=json.dumps(extra))
+            depth = self.slow.qsize()
+            job.status_msg_id = await self._say(
+                job, "已收到图库链接" + (f"，前面还有 {depth} 个任务" if depth else "，正在读取…"))
+            await db.update_task(task_id, status_msg_id=job.status_msg_id)
+            await self.slow.put(job)
+            return task_id
+
         # 推文走 URL 直发时通常不到一秒就完成，先发一条「已排队」再删掉
         # 反而让结果出现得更慢。只有回退到中转时才显示进度。
         if not tweet.is_tweet(link):
@@ -390,6 +409,8 @@ class Runner:
     async def _dispatch(self, job: Job, lane: str) -> None:
         if (job.extra or {}).get("kind") == "tr":
             await self._run_tr(job, lane)
+        elif (job.extra or {}).get("kind") == "eh":
+            await self._run_eh(job)
         elif not tweet.is_tweet(job.link) and len(batch_links(job.link)) > 1:
             await self._run_grab_batch(job)
         elif tweet.is_tweet(job.link):
@@ -757,6 +778,258 @@ class Runner:
         await db.update_task(job.task_id, state="done", error=None)
         await db.bump_usage(job.owner_id, 0)
         await self._drop_status(job)
+
+    # ------------------------------------------------------------ e-hentai 图库
+
+    async def _eh_save(self, job: Job) -> None:
+        await db.update_task(job.task_id, extra=json.dumps(job.extra, ensure_ascii=False))
+
+    async def _run_eh(self, job: Job) -> None:
+        """图库链接 → 图库频道：bot 发封面帖，user 账号在评论区发简介、相册、zip；
+        本人收到复制过来的封面（带「浏览」按钮）和 zip。
+
+        每一步做完都记进 tasks.extra：重试、重启时已经发出去的不再发，
+        相册从没发的那组接着发；图片在临时目录里，下过的不重下。
+        同一个图库以前发过（kv 里有记录）就直接复制，不再下载。
+        """
+        x = job.extra
+        ref = ehentai.parse(x["url"])
+        why = ehentai.unavailable(ref)
+        if why:
+            raise ehentai.EhError(why)
+        if ehentai.GROUP is None:
+            raise ehentai.EhError("图库频道的评论群还没确认：看启动日志里 EH_CHANNEL 的检查结果。")
+        channel, group = CFG.eh_channel, ehentai.GROUP
+
+        if "g" not in x and await self._eh_from_cache(job, ref):
+            log.info("task=%s eh %s：以前发过，直接复制", job.task_id, ref.gid)
+        if "g" in x:
+            g = ehentai.Gallery.from_dict(x["g"])
+        else:
+            await self._say(job, "📖 正在读取图库信息…")
+            async with ehentai.session() as http:
+                g = await ehentai.fetch_gallery(http, ref)
+            x["g"] = g.to_dict()
+            await self._eh_save(job)
+
+        work = ehentai.work_dir(job.task_id)
+        files: list = []
+        if not x.get("zip"):
+            files = await self._eh_download(job, g, work)
+            if "plan" not in x:
+                kinds = await asyncio.to_thread(ehentai.page_kinds, work, files)
+                x["plan"] = ehentai.plan_chunks(kinds)
+                x["orig"] = all(f.orig for f in files)
+                await self._eh_save(job)
+
+        if not x.get("post"):
+            from aiogram.types import FSInputFile
+            cover = await asyncio.to_thread(ehentai.make_cover, work, files[0])
+            m = await self.bot.send_photo(
+                channel, FSInputFile(cover), caption=ehentai.caption_html(g),
+                parse_mode="HTML", reply_markup=ehentai.keyboard(g))
+            x["post"] = m.message_id
+            await self._eh_save(job)
+
+        if not x.get("zip"):
+            suid = acl.session_user(job.owner_id)
+            client = await POOL.acquire(suid)
+            async with POOL.using(suid):
+                peer, top = await ehentai.thread_of(client, channel, x["post"])
+                if not x.get("intro"):
+                    m = await client.send_message(peer, ehentai.intro_html(g), parse_mode="html",
+                                                  reply_to=top, link_preview=False)
+                    x["intro"] = m.id
+                    await self._eh_save(job)
+            # 封面先给本人：评论区里的图边发边能看
+            if not x.get("card"):
+                x["card"] = await self._eh_card(job.request_chat_id, g, x, job.request_msg_id)
+                await self._eh_save(job)
+            await self._eh_albums(job, g, work, files, client, suid, peer, top)
+            x["zip"] = await self._eh_zip(job, g, work, files, client, suid, peer, top)
+            await self._eh_save(job)
+            await db.kv_set(ehentai.cache_key(g.gid), ehentai.cache_value(g, x))
+
+        if not x.get("card"):
+            x["card"] = await self._eh_card(job.request_chat_id, g, x, job.request_msg_id)
+            await self._eh_save(job)
+        if not x.get("zip_sent"):
+            from aiogram.types import ReplyParameters
+            for mid in x["zip"]:
+                await self.bot.copy_message(
+                    job.request_chat_id, group, mid,
+                    reply_parameters=ReplyParameters(message_id=x["card"],
+                                                     allow_sending_without_reply=True))
+            x["zip_sent"] = True
+            await self._eh_save(job)
+        ehentai.drop_work(job.task_id)
+
+        ok = True
+        if job.forward_to and not x.get("fw_done"):
+            ok = await self._eh_forward(job, g)
+            x["fw_done"] = True
+            await self._eh_save(job)
+
+        total = sum(f.size for f in files)
+        await db.update_task(job.task_id, state="done", error=None, bytes_moved=total)
+        await db.bump_usage(job.owner_id, total)
+        if ok:
+            await self._drop_status(job)
+
+    async def _eh_from_cache(self, job: Job, ref: "ehentai.Ref") -> bool:
+        """以前发过的图库：把封面和 zip 从图库频道 / 评论群复制给本人。
+
+        频道里的帖子被删了（复制失败）就忘掉记录，返回 False 照常从头做。
+        以前是缩小图、现在填了 EH_COOKIE 的也从头做（这次能拿原图）。
+        """
+        raw = await db.kv_get(ehentai.cache_key(ref.gid))
+        if not raw:
+            return False
+        c = json.loads(raw)
+        if CFG.eh_cookie and not c.get("orig"):
+            return False
+        g = ehentai.Gallery.from_dict(c["g"])
+        from aiogram.types import ReplyParameters
+        card = None
+        try:
+            card = await self._eh_card(job.request_chat_id, g, c, job.request_msg_id)
+            for mid in c["zip"]:
+                await self.bot.copy_message(
+                    job.request_chat_id, ehentai.GROUP, mid,
+                    reply_parameters=ReplyParameters(message_id=card,
+                                                     allow_sending_without_reply=True))
+        except TelegramBadRequest as e:
+            log.info("task=%s eh %s：以前的帖子不在了（%s），重新做", job.task_id, ref.gid, e)
+            if card is not None:
+                try:
+                    await self.bot.delete_message(job.request_chat_id, card)
+                except Exception:  # noqa: BLE001
+                    pass
+            await db.kv_set(ehentai.cache_key(ref.gid), None)
+            return False
+        job.extra.update(g=c["g"], post=c["post"], intro=c["intro"], zip=c["zip"],
+                         orig=c.get("orig"), card=card, zip_sent=True)
+        await self._eh_save(job)
+        return True
+
+    async def _eh_download(self, job: Job, g: "ehentai.Gallery", work) -> list:
+        ehentai.check_disk(g, work)
+        want = "原图" if CFG.eh_cookie else "图片"
+        log.info("task=%s eh %s：%d 页 · %s · %s", job.task_id, g.gid, g.length,
+                 g.file_size, "原图" if CFG.eh_cookie else "未配置 EH_COOKIE，只有缩小图")
+
+        def prog(done: int, total: int, nbytes: int) -> None:
+            self._tr_progress(job, f"⬇️ 下载{want} {done}/{total}", done / total,
+                              streamer.human_size(nbytes))
+
+        async with ehentai.session() as http:
+            return await ehentai.download_all(http, g, work, prog)
+
+    async def _eh_card(self, chat: int, g: "ehentai.Gallery", rec: dict,
+                       reply_to: Optional[int]) -> int:
+        """把图库频道里的封面帖复制给本人，多一个直达评论区的「浏览」按钮。"""
+        from aiogram.types import ReplyParameters
+        browse = ehentai.browse_url(CFG.eh_channel, rec["post"], rec["intro"])
+        m = await self.bot.copy_message(
+            chat, CFG.eh_channel, rec["post"], reply_markup=ehentai.keyboard(g, browse),
+            reply_parameters=(ReplyParameters(message_id=reply_to,
+                                              allow_sending_without_reply=True)
+                              if reply_to else None))
+        return m.message_id
+
+    async def _eh_albums(self, job: Job, g: "ehentai.Gallery", work, files: list,
+                         client, suid: int, peer, top: int) -> None:
+        """按 plan 一组一组发进评论区，每发完一组记一次，断了从下一组接着发。"""
+        x = job.extra
+        plan = x["plan"]
+        total = len(files)
+        for i in range(x.get("sent", 0), len(plan)):
+            kind, first, last = plan[i]
+            self._tr_progress(job, f"🖼 发布图片 {last}/{total}", last / total)
+            paths = await asyncio.to_thread(ehentai.chunk_files, work, files, kind, first, last)
+            cap = ehentai.chunk_caption(kind, first, last, total)
+            async with POOL.using(suid):
+                if len(paths) == 1:
+                    await client.send_file(peer, str(paths[0]), caption=cap, reply_to=top,
+                                           force_document=kind == "file")
+                else:
+                    await client.send_file(peer, [str(p) for p in paths],
+                                           caption=[cap] + [""] * (len(paths) - 1),
+                                           reply_to=top, force_document=kind == "file")
+            stallguard.touch()
+            x["sent"] = i + 1
+            await self._eh_save(job)
+            await asyncio.sleep(EH_ALBUM_GAP)
+
+    async def _eh_zip(self, job: Job, g: "ehentai.Gallery", work, files: list,
+                      client, suid: int, peer, top: int) -> list[int]:
+        """打包（超过 MAX_UPLOAD_SIZE 分卷），由 user 账号发进评论区，返回评论群里的消息 id。
+
+        user 账号没有 bot 的 50 MB 上传上限；之后照常由 bot 复制给本人。
+        """
+        from telethon.tl.types import DocumentAttributeFilename
+        vols = ehentai.total_volumes(files)
+        ids: list[int] = []
+        for i, vol in enumerate(vols, 1):
+            path = CFG.tmp_dir / f"a{job.task_id}_eh{i}.zip.part"
+            tag = f"（第 {i}/{len(vols)} 卷）" if len(vols) > 1 else ""
+            async with streamer.disk_slot(sum(f.size for f in vol)):
+                await db.update_task(job.task_id, tmp_path=str(path))
+                try:
+                    await self._say(job, f"🗜 正在打包 {len(vol)} 张图{tag}…")
+                    await asyncio.to_thread(ehentai.write_zip, work, vol, path)
+                    start = time.monotonic()
+
+                    def up(done: int, total: int, i=i) -> None:
+                        stallguard.touch()
+                        self._progress(job, "⬆️ 上传压缩包", done, total,
+                                       time.monotonic() - start, i, len(vols))
+
+                    async with POOL.using(suid):
+                        msg = await client.send_file(
+                            peer, str(path), force_document=True, reply_to=top,
+                            caption=ehentai.zip_caption(g, vol, i, len(vols)),
+                            parse_mode="html", mime_type="application/zip",
+                            attributes=[DocumentAttributeFilename(
+                                ehentai.volume_name(g, i, len(vols)))],
+                            part_size_kb=512, progress_callback=up)
+                    ids.append(msg.id)
+                finally:
+                    path.unlink(missing_ok=True)
+                    await db.update_task(job.task_id, tmp_path=None)
+        return ids
+
+    async def _eh_forward(self, job: Job, g: "ehentai.Gallery") -> bool:
+        """fw：去向的读者进不了图库频道，所以只给封面和 zip，不带「浏览」按钮。
+
+        bot 能在去向频道发帖就由 bot 复制（带评分、收藏按钮）；否则由 user 账号
+        引用同一张封面图另发一条（评分、收藏写进说明），zip 隐藏来源转过去。
+        内容已经送到本人手里，失败只提示。
+        """
+        x = job.extra
+        try:
+            target = await self._bot_post_target(job.forward_to)
+            if target is not None:
+                await self.bot.copy_message(target, CFG.eh_channel, x["post"],
+                                            reply_markup=ehentai.keyboard(g))
+                for mid in x["zip"]:
+                    await self.bot.copy_message(target, ehentai.GROUP, mid)
+            else:
+                suid = acl.session_user(job.owner_id)
+                client = await POOL.acquire(suid)
+                async with POOL.using(suid):
+                    entity = await forward.resolve(client, job.forward_to)
+                    src = await client.get_messages(CFG.eh_channel, ids=x["post"])
+                    if src is None or not src.media:
+                        raise forward.ForwardError("图库频道里的封面帖不见了")
+                    await client.send_file(entity, src.media, parse_mode="html",
+                                           caption=ehentai.caption_html(g, stats=True))
+                    await forward.send(client, job.forward_to, ehentai.GROUP, x["zip"])
+        except Exception as e:  # noqa: BLE001
+            log.warning("task=%s 图库转发失败: %s", job.task_id, e)
+            await self._say(job, f"⚠️ 转发失败：{e}")
+            return False
+        return True
 
     # ------------------------------------------------------------ 收尾
 
@@ -1218,6 +1491,8 @@ class Runner:
 
     async def _fail(self, job: Job, reason: str) -> None:
         log.warning("task=%s 失败：%s", job.task_id, reason[:300])
+        if (job.extra or {}).get("kind") == "eh":
+            ehentai.drop_work(job.task_id)      # 不会再重试了，下好的图不留
         await db.update_task(job.task_id, state="failed", error=reason[:500])
         await self._say(job, f"❌ {reason}")
 
