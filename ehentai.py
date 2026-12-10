@@ -18,12 +18,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import html
+import itertools
 import json
 import logging
 import os
 import re
 import shutil
+import threading
 import time
 import zipfile
 from dataclasses import asdict, dataclass, field
@@ -680,23 +683,42 @@ _EXT = {"image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif",
         "image/webp": ".webp", "image/avif": ".avif"}
 
 
-async def _download(http, url: str, dest: Path) -> tuple[int, str]:
-    """下一张图到 dest（.part），返回 (字节数, 扩展名)。拿到的不是图片就抛 _BadImage。"""
-    async with http.get(url, allow_redirects=True) as r:
+def _jar_cookies(http) -> list[tuple[str, str, str]]:
+    """会话里的 cookie，(名, 值, 域)。没有域的不要：免得登录 cookie 发给 H@H 节点。"""
+    return [(m.key, m.value, m["domain"]) for m in http.cookie_jar if m["domain"]]
+
+
+@contextlib.contextmanager
+def _http_get(url: str, cookies: list[tuple[str, str, str]]):
+    """同步 GET（requests，流式）。cookie 按域名带，跟随跳转。"""
+    import requests
+    with requests.Session() as s:
+        s.headers["User-Agent"] = UA
+        for name, value, domain in cookies:
+            s.cookies.set(name, value, domain=domain, path="/")
+        with s.get(url, stream=True, timeout=(20, 60)) as r:
+            yield r
+
+
+def _download_sync(url: str, dest: Path, cookies, stop: threading.Event) -> tuple[int, str]:
+    with _http_get(url, cookies) as r:
         final = str(r.url)
         ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         if "bounce_login" in final:
             raise _BadImage("没有登录（EH_COOKIE 无效或已过期）")
-        if r.status >= 400:
-            raise _BadImage(f"HTTP {r.status}")
+        if r.status_code >= 400:
+            raise _BadImage(f"HTTP {r.status_code}")
         if not ctype.startswith("image/"):
-            snippet = _text(await r.text(errors="replace"))[:120]
+            head = b"".join(itertools.islice(r.iter_content(4096), 4))
+            snippet = _text(head.decode(errors="replace"))[:120]
             raise _BadImage(snippet or f"返回的不是图片（{ctype or '未知类型'}）")
         if re.search(r"/509s?\.gif$", final):
             raise _BadImage("图片配额用完了（509）")
         n = 0
         with open(dest, "wb") as f:
-            async for chunk in r.content.iter_chunked(256 * 1024):
+            for chunk in r.iter_content(256 * 1024):
+                if stop.is_set():
+                    raise RuntimeError("已取消")
                 f.write(chunk)
                 n += len(chunk)
                 touch()
@@ -704,6 +726,21 @@ async def _download(http, url: str, dest: Path) -> tuple[int, str]:
         raise _BadImage("下载到的是空文件")
     ext = _EXT.get(ctype) or (os.path.splitext(final.split("?")[0])[1].lower()[:5] or ".jpg")
     return n, ext
+
+
+async def _download(http, url: str, dest: Path) -> tuple[int, str]:
+    """下一张图到 dest（.part），返回 (字节数, 扩展名)。拿到的不是图片就抛 _BadImage。
+
+    图片不用 aiohttp 下：不少 H@H 节点发完不正常关 TLS，asyncio 的 SSL 会把最后
+    几 KB 连同连接一起丢掉（ClientPayloadError / SSLEOFError），curl、requests
+    同一个地址都能拿全。所以放到线程里用 requests 下；cookie 从会话里取。
+    取消时（/killall）线程在下一块数据处停下。
+    """
+    stop = threading.Event()
+    try:
+        return await asyncio.to_thread(_download_sync, url, dest, _jar_cookies(http), stop)
+    finally:
+        stop.set()
 
 
 def work_dir(task_id: int) -> Path:
@@ -782,11 +819,17 @@ async def download_page(http, g: Gallery, idx: int, d: Path, man: dict,
     note = ""
     res = None
     if info["orig"] and want_orig:
-        try:
-            n, ext = await _download(http, info["orig"], part)
-            res = PageFile(idx, stem + ext, True, n)
-        except _BadImage as e:
-            note = f"原图下载失败：{e}"
+        for attempt in range(2):
+            try:
+                n, ext = await _download(http, info["orig"], part)
+                res = PageFile(idx, stem + ext, True, n)
+                break
+            except _BadImage as e:
+                note = f"原图下载失败：{e}"
+                break
+            except Exception as e:  # noqa: BLE001 —— 断线、超时：再试一次，还不行用缩小图
+                note = f"原图下载失败：{e}"
+        if res is None:
             log.info("图库 %s 第 %d 页%s，改用缩小图", g.gid, idx, note)
     elif info["orig"]:
         note = "未配置 EH_COOKIE"

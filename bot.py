@@ -23,7 +23,7 @@ _LAZY_MODELS = lowmem.install()
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramNetworkError
+from aiogram.exceptions import TelegramForbiddenError, TelegramNetworkError
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import CallbackQuery, Message
 from telethon import utils
@@ -1028,6 +1028,7 @@ async def _serve(bot: Bot) -> None:
     await menu.setup(bot)
 
     dp = Dispatcher()
+    dp.message.outer_middleware(_skip_eh_group)
     dp.include_router(admin.router)
     dp.include_router(prefs.router)
     dp.include_router(router)
@@ -1074,6 +1075,17 @@ async def _check_relay(bot: Bot) -> None:
         sys.exit(1)
 
 
+async def _skip_eh_group(handler, event: Message, data: dict):
+    """图库频道的评论群里的消息一律不理。
+
+    bot 是那里的管理员，群里每条消息都会推过来：频道帖的自动转发（会被回「无权使用」）、
+    user 账号发的相册（会被当成发给 bot 的图片）、简介里的原始链接（会再起一个图库任务）。
+    """
+    if ehentai.GROUP is not None and event.chat.id in (ehentai.GROUP, CFG.eh_channel):
+        return None
+    return await handler(event, data)
+
+
 async def _check_eh(bot: Bot, bot_id: int) -> None:
     """EH_CHANNEL 填了就验证：是频道、挂了评论群、bot 在两边都是管理员。
 
@@ -1095,8 +1107,12 @@ async def _check_eh(bot: Bot, bot_id: int) -> None:
             raise ValueError(f"bot 在《{chat.title}》里不是能发帖的管理员")
         if not chat.linked_chat_id:
             raise ValueError(f"《{chat.title}》没有挂评论群（频道设置 → 讨论）")
-        group = await bot.get_chat(chat.linked_chat_id)
-        gm = await bot.get_chat_member(group.id, bot_id)
+        try:
+            group = await bot.get_chat(chat.linked_chat_id)
+            gm = await bot.get_chat_member(group.id, bot_id)
+        except TelegramForbiddenError as e:
+            raise ValueError(f"bot 不在《{chat.title}》的评论群里：把 bot 加进评论群并设为管理员"
+                             f"（{e.message}）") from e
         if gm.status not in ("administrator", "creator"):
             raise ValueError(f"bot 在评论群《{group.title}》里不是管理员")
     except Exception as e:  # noqa: BLE001

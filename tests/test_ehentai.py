@@ -4,6 +4,7 @@
 页面用照真实结构手写的小样本，网络和 Telegram 全部用替身，不联网。
 """
 import asyncio
+import contextlib
 import json
 import os
 import sys
@@ -350,14 +351,26 @@ def test_chunk_files_and_cover(tmp_path):
 # ================================================================ 下载
 
 class Resp:
-    def __init__(self, url, status=200, ctype="text/html", body=b""):
+    """网页（aiohttp 的样子）和图片（requests 的样子）两用。exc：图片读到一半断掉。"""
+
+    def __init__(self, url, status=200, ctype="text/html", body=b"", exc=None):
         self.url, self.status = url, status
         self.headers = {"Content-Type": ctype}
         self._body = body if isinstance(body, bytes) else body.encode()
         self.content = SimpleNamespace(iter_chunked=self._chunks)
+        self.exc = exc
 
     async def _chunks(self, n):
         yield self._body
+
+    @property
+    def status_code(self):
+        return self.status
+
+    def iter_content(self, n):
+        yield self._body[: len(self._body) // 2] if self.exc else self._body
+        if self.exc:
+            raise self.exc
 
     async def text(self, errors="strict"):
         return self._body.decode()
@@ -370,15 +383,26 @@ class Resp:
 
 
 class FakeHTTP:
-    """routes: 请求地址 -> Resp 或 [Resp, …]（依次返回）。"""
+    """routes: 请求地址 -> Resp 或 [Resp, …]（依次返回）。图片走的同步请求也从这里取。"""
+    current = None
+    cookie_jar = ()
 
     def __init__(self, routes):
         self.routes, self.hits = routes, []
+        FakeHTTP.current = self
 
     def get(self, url, **kw):
         self.hits.append(url)
         r = self.routes[url]
         return r.pop(0) if isinstance(r, list) else r
+
+
+@pytest.fixture(autouse=True)
+def _images_via_fake_http(monkeypatch):
+    @contextlib.contextmanager
+    def get(url, cookies):
+        yield FakeHTTP.current.get(url)
+    monkeypatch.setattr(eh, "_http_get", get)
 
 
 def one_page_gallery():
@@ -429,6 +453,62 @@ async def test_without_cookie_no_original_attempt_and_reuse_manifest():
                       ORIG: Resp("https://h/01.jpg", ctype="image/jpeg", body=b"J")})
     [pf3] = await eh.download_all(http3, g, wd())
     assert pf3.orig and not (wd() / "001.webp").exists()
+
+
+async def test_original_retried_once_after_dropped_connection():
+    """H@H 节点断线（线上是 SSLEOFError）：原图再要一次，拿到了就不退回缩小图。"""
+    object.__setattr__(CFG, "eh_cookie", "ipb_member_id=1; ipb_pass_hash=x")
+    g = one_page_gallery()
+    http = FakeHTTP({g.pages[0]: Resp(g.pages[0], body=S_PAGE),
+                     ORIG: [Resp("https://h/01.jpg", ctype="image/jpeg", body=b"JJJJ",
+                                 exc=ConnectionError("EOF occurred in violation of protocol")),
+                            Resp("https://h/01.jpg", ctype="image/jpeg", body=b"J" * 10)]})
+    [pf] = await eh.download_all(http, g, wd())
+    assert (pf.file, pf.orig, pf.size, pf.note) == ("001.jpg", True, 10, "")
+    assert http.hits.count(ORIG) == 2 and SMALL not in http.hits
+
+
+async def test_original_keeps_failing_falls_back_instead_of_failing_task():
+    object.__setattr__(CFG, "eh_cookie", "ipb_member_id=1; ipb_pass_hash=x")
+    g = one_page_gallery()
+    cut = ConnectionError("EOF occurred in violation of protocol")
+    http = FakeHTTP({g.pages[0]: Resp(g.pages[0], body=S_PAGE),
+                     ORIG: [Resp("https://h/01.jpg", ctype="image/jpeg", body=b"JJ", exc=cut),
+                            Resp("https://h/01.jpg", ctype="image/jpeg", body=b"JJ", exc=cut)],
+                     SMALL: Resp(SMALL, ctype="image/webp", body=b"W" * 5)})
+    [pf] = await eh.download_all(http, g, wd())
+    assert (pf.file, pf.orig) == ("001.webp", False) and "EOF" in pf.note
+
+
+def test_cookies_only_go_with_their_domain():
+    from http.cookies import SimpleCookie
+    m = SimpleCookie()
+    m["igneous"], m["stray"] = "abc", "x"
+    m["igneous"]["domain"] = "exhentai.org"
+    http = SimpleNamespace(cookie_jar=[m["igneous"], m["stray"]])
+    assert eh._jar_cookies(http) == [("igneous", "abc", "exhentai.org")], \
+        "没有域名的 cookie 不带，免得发给 H@H 节点"
+
+
+async def test_download_sync_stops_when_cancelled(monkeypatch):
+    """/killall 取消时，线程里的下载在下一块数据处停下，不会接着把图下完。"""
+    import threading
+
+    class Slow:
+        url, status_code, headers = "https://h/01.jpg", 200, {"Content-Type": "image/jpeg"}
+
+        def iter_content(self, n):
+            for _ in range(1000):
+                yield b"x"
+
+    @contextlib.contextmanager
+    def get(url, cookies):
+        yield Slow()
+    monkeypatch.setattr(eh, "_http_get", get)
+    stop = threading.Event()
+    stop.set()
+    with pytest.raises(RuntimeError, match="已取消"):
+        eh._download_sync("https://h/01.jpg", wd().parent / "x.part", [], stop)
 
 
 async def test_page_without_original_link_is_original():
@@ -686,11 +766,11 @@ async def test_run_eh_full_flow(runner, monkeypatch):
     await runner._run_eh(new_job())
     bot, client = runner.bot, runner.client
 
-    # ① bot 在图库频道发封面帖：说明 + 评分收藏按钮，没有浏览按钮
+    # ① bot 在图库频道发封面帖：不带按钮（带了 Telegram 不开评论区），评分收藏写进说明
     photo = bot.log[0]
     assert photo[:2] == ("photo", CHANNEL)
-    assert photo[2]["caption"] == eh.caption_html(make_gallery(length=3))
-    assert [b.text for b in photo[2]["reply_markup"].inline_keyboard[1]] == ["原始链接"]
+    assert photo[2]["caption"] == eh.caption_html(make_gallery(length=3), stats=True)
+    assert "reply_markup" not in photo[2]
     post = 1001
     # ② user 账号在评论区发简介，回复的是封面帖在评论群里的那条
     assert runner.calls[2] == ("thread", CHANNEL, post)
@@ -700,6 +780,7 @@ async def test_run_eh_full_flow(runner, monkeypatch):
     # ③ 本人先收到复制过来的封面，多一个直达评论区的浏览按钮，回复原消息
     card = bot.copies()[0]
     assert card[1:4] == (9, CHANNEL, post)
+    assert card[4]["caption"] == eh.caption_html(make_gallery(length=3)), "评分收藏换成按钮"
     assert card[4]["reply_parameters"].message_id == 77
     browse = card[4]["reply_markup"].inline_keyboard[1][0]
     assert browse.url == f"https://t.me/c/2222222222/{post}?comment={intro}"
@@ -808,6 +889,7 @@ async def test_run_eh_fw_via_bot_when_it_can_post(runner, monkeypatch):
     await runner._run_eh(new_job(forward_to="@chan"))
     fw = [c for c in runner.bot.copies() if c[1] == -100777]
     assert [c[2:4] for c in fw] == [(CHANNEL, 1001), (GROUP, 501)]
+    assert "⭐" not in fw[0][4]["caption"]
     assert [b.text for b in fw[0][4]["reply_markup"].inline_keyboard[1]] == ["原始链接"], \
         "去向的读者进不了图库频道，不给浏览按钮"
 
@@ -868,6 +950,21 @@ class CheckBot:
         return SimpleNamespace(status="administrator" if ok else "member", can_post_messages=ok)
 
 
+async def test_check_eh_says_bot_not_in_group(monkeypatch, caplog):
+    import bot as botmod
+    from aiogram.exceptions import TelegramForbiddenError
+
+    class NotInGroup(CheckBot):
+        async def get_chat_member(self, cid, uid):
+            if cid != CHANNEL:
+                raise TelegramForbiddenError(method=SimpleNamespace(),
+                                             message="bot is not a member of the supergroup chat")
+            return await super().get_chat_member(cid, uid)
+    with pytest.raises(SystemExit):
+        await botmod._check_eh(NotInGroup(), 1)
+    assert "把 bot 加进评论群" in caplog.text
+
+
 @pytest.mark.parametrize("kw", [dict(linked=None), dict(ctype="supergroup"),
                                 dict(ch_admin=False), dict(gr_admin=False)])
 async def test_check_eh_exits_on_misconfig(monkeypatch, kw):
@@ -886,3 +983,16 @@ async def test_check_eh_finds_group(monkeypatch):
     object.__setattr__(CFG, "eh_channel", CFG.relay_channel_id)
     with pytest.raises(SystemExit):
         await botmod._check_eh(CheckBot(), 1)
+
+
+async def test_bot_ignores_messages_in_eh_group():
+    """评论群里的自动转发、相册、带图库链接的简介都不能交给处理函数。"""
+    import bot as botmod
+    seen = []
+
+    async def handler(event, data):
+        seen.append(event.chat.id)
+
+    for cid in (GROUP, CHANNEL, 42):
+        await botmod._skip_eh_group(handler, SimpleNamespace(chat=SimpleNamespace(id=cid)), {})
+    assert seen == [42]

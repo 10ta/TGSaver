@@ -117,6 +117,8 @@ class Job:
     # 当前是哪一次运行在登记 _active。任务会在通道间交接（快→慢、慢→转写），
     # 接手的 worker 可能在交出方收尾之前就开跑了，收尾时只能撤自己那一次的登记
     run_token: Any = field(default=None, repr=False, compare=False)
+    # 状态消息的更新排队依次发，见 _say
+    say_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
 
     @property
     def relayed(self) -> bool:
@@ -825,9 +827,11 @@ class Runner:
         if not x.get("post"):
             from aiogram.types import FSInputFile
             cover = await asyncio.to_thread(ehentai.make_cover, work, files[0])
+            # 不能带按钮：Telegram 不给带 inline 按钮的频道帖开评论区。
+            # 评分、收藏写进说明；复制给本人时换成不带它们的说明，加上按钮
             m = await self.bot.send_photo(
-                channel, FSInputFile(cover), caption=ehentai.caption_html(g),
-                parse_mode="HTML", reply_markup=ehentai.keyboard(g))
+                channel, FSInputFile(cover), caption=ehentai.caption_html(g, stats=True),
+                parse_mode="HTML")
             x["post"] = m.message_id
             await self._eh_save(job)
 
@@ -927,11 +931,13 @@ class Runner:
 
     async def _eh_card(self, chat: int, g: "ehentai.Gallery", rec: dict,
                        reply_to: Optional[int]) -> int:
-        """把图库频道里的封面帖复制给本人，多一个直达评论区的「浏览」按钮。"""
+        """把图库频道里的封面帖复制给本人：说明里的评分收藏换成按钮，
+        多一个直达评论区的「浏览」按钮。"""
         from aiogram.types import ReplyParameters
         browse = ehentai.browse_url(CFG.eh_channel, rec["post"], rec["intro"])
         m = await self.bot.copy_message(
-            chat, CFG.eh_channel, rec["post"], reply_markup=ehentai.keyboard(g, browse),
+            chat, CFG.eh_channel, rec["post"], caption=ehentai.caption_html(g),
+            parse_mode="HTML", reply_markup=ehentai.keyboard(g, browse),
             reply_parameters=(ReplyParameters(message_id=reply_to,
                                               allow_sending_without_reply=True)
                               if reply_to else None))
@@ -1011,6 +1017,7 @@ class Runner:
             target = await self._bot_post_target(job.forward_to)
             if target is not None:
                 await self.bot.copy_message(target, CFG.eh_channel, x["post"],
+                                            caption=ehentai.caption_html(g), parse_mode="HTML",
                                             reply_markup=ehentai.keyboard(g))
                 for mid in x["zip"]:
                     await self.bot.copy_message(target, ehentai.GROUP, mid)
@@ -1523,29 +1530,40 @@ class Runner:
     # ------------------------------------------------------------ 状态消息
 
     async def _say(self, job: Job, text: str) -> Optional[int]:
-        """创建或原地更新状态消息。内容没变就不发请求。"""
+        """创建或原地更新状态消息。内容没变就不发请求。
+
+        同一个任务的更新排队依次发出：进度条是在后台发的，不排队的话可能比随后的
+        「❌ 失败」晚到，把它盖掉。排队期间来了更新的内容，这一条就不发了，由新的发。
+        被限流就等完再发，不然最后一句（失败原因）会丢。
+        """
         if text == job.last_text:
             return job.status_msg_id
         job.last_text = text
-        try:
-            if job.status_msg_id is None:
-                from aiogram.types import ReplyParameters
-                m = await self.bot.send_message(
-                    job.request_chat_id, text,
-                    reply_parameters=ReplyParameters(
-                        message_id=job.request_msg_id),
-                )
-                job.status_msg_id = m.message_id
-            else:
-                await self.bot.edit_message_text(
-                    text, chat_id=job.request_chat_id,
-                    message_id=job.status_msg_id)
-        except TelegramBadRequest:
-            pass          # 消息被用户删了，或内容未变，忽略
-        except TelegramRetryAfter as e:
-            await asyncio.sleep(e.retry_after)
-        except Exception as e:  # noqa: BLE001
-            log.debug("状态消息更新失败: %s", e)
+        async with job.say_lock:
+            for _ in range(3):
+                if job.last_text != text:
+                    break
+                try:
+                    if job.status_msg_id is None:
+                        from aiogram.types import ReplyParameters
+                        m = await self.bot.send_message(
+                            job.request_chat_id, text,
+                            reply_parameters=ReplyParameters(
+                                message_id=job.request_msg_id),
+                        )
+                        job.status_msg_id = m.message_id
+                    else:
+                        await self.bot.edit_message_text(
+                            text, chat_id=job.request_chat_id,
+                            message_id=job.status_msg_id)
+                    break
+                except TelegramBadRequest:
+                    break         # 消息被用户删了，或内容未变，忽略
+                except TelegramRetryAfter as e:
+                    await asyncio.sleep(e.retry_after)
+                except Exception as e:  # noqa: BLE001
+                    log.debug("状态消息更新失败: %s", e)
+                    break
         return job.status_msg_id
 
     async def _drop_status(self, job: Job) -> None:

@@ -9,3 +9,5 @@ python-dotenv>=1.0
 aiohttp>=3.9
 # e-hentai 图库：读图片尺寸、把 webp / 超大图转成能当照片发的 JPEG
 Pillow>=10
+# e-hentai 图库下图片：不少 H@H 节点发完不正常关 TLS，aiohttp 会丢掉最后几 KB，requests 不会
+requests>=2.31
