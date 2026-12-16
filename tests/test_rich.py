@@ -117,16 +117,15 @@ def test_album_uses_card():
     assert "原帖链接" in p["fallback_html"]
 
 
-def test_batch_card_labels_and_skip():
+def test_batch_card_labels():
     a, b = _tw("甲", 1, "A", "a", "1"), _tw("乙", 3, "B", "b", "2")
-    extra, media = tweet.plan_batch([a, b], skipped=1, ui="rich")
+    extra, media = tweet.plan_batch([a, b], ui="rich")
     c = extra["card"]
     assert len(media) == 4 and extra["ui"] == "card"
     assert "<p><b>1</b> · <b>A</b> · #a</p><p>甲</p><p><b>2-4</b> · <b>B</b> · #b</p>" in c
-    assert c.count("<hr/>") == 1 and "未能取到</p><hr/><tg-button-row>" in c, \
+    assert c.count("<hr/>") == 1 and "</p><hr/><tg-button-row>" in c, \
         "条目之间不画线，文字和按钮之间一条"
     assert ">原帖 1</tg-button>" in c and ">原帖 2-4</tg-button>" in c
-    assert "其中 1 条未能取到" in c
 
 
 def test_batch_text_only_card():
@@ -446,8 +445,8 @@ def test_merged_only_where_card_would_be():
                                 ui="merged")
     assert extra["ui"] == "card", "没有媒体就没什么可合的"
     extra, _ = tweet.plan_batch([_tw("甲", 1, "A", "a", "1"), _tw("乙", 2, "B", "b", "2")],
-                                skipped=1, ui="merged")
-    assert extra["ui"] == "merged" and extra["merged"]["note"].endswith("其中 1 条未能取到")
+                                ui="merged")
+    assert extra["ui"] == "merged"
 
 
 def test_merged_message_blocks(monkeypatch):

@@ -222,8 +222,11 @@ https://fxtwitter.com/用户/status/123
 `twitter.com` / `vxtwitter` / `fixupx` / `fixvx`、`/i/status/`、
 带 `/photo/1` 或 `?s=46` 这类尾巴的都认，同一条帖子贴多次只处理一次。
 
-正文数据经 [FxEmbed](https://github.com/FxEmbed/FxEmbed) 的 JSON API
-（`api.fxtwitter.com/2/status/{id}`）获取，组装成：
+正文数据按 `TWEET_SOURCES` 的顺序取，前一家取不到才问下一家，默认
+vxTwitter API → [FxEmbed](https://github.com/FxEmbed/FxEmbed) 的 JSON API（`api.fxtwitter.com`）
+→ FixupX 嵌入页。X 标成敏感内容的帖子，FxTwitter API 几乎一律返回「unavailable」，
+vxTwitter 照样能取，所以默认放第一。哪家明确说帖子已删除、账号冻结或受保护就不再往下问。
+取到后组装成：
 
 ```
 ┌──────────────────────┐
@@ -378,6 +381,9 @@ TWEET_PREVIEW_TIMEOUT=20                # auto 等预览生成的最长秒数
 TWEET_SIGNATURE_TEXT=@你的频道           # 末尾 "via 署名" 那一行，留空不显示
 TWEET_SIGNATURE_URL=https://t.me/xxx
 FXTWITTER_API=https://api.fxtwitter.com # 自建 FxEmbed 实例时改这里
+TWEET_SOURCES=vx,fx,fixupx              # 推文数据来源，按顺序尝试，取到即停
+VXTWITTER_API=https://api.vxtwitter.com
+FIXUPX_HOST=fixupx.com                  # 嵌入页兜底：多图只认前 4 张
 FXTWITTER_HOST=fxtwitter.com            # 生成预览用的域名
 ```
 
@@ -872,7 +878,7 @@ prefs.py          /setting 开关的存取与按钮
 rich.py           富文本工具：/help 折叠、/status 表格、进度条
 pack.py           收集箱与 /pack 组装
 spoiler.py        剧透总开关的统一处理（零流量重发）
-tweet.py          推文链接识别、FxTwitter API 解析、消息组装
+tweet.py          推文链接识别、多来源取数据（vx / fx / fixupx）、消息组装
 ehentai.py        e-hentai / exhentai 图库：解析、下原图、封面与简介排版、分组、转 JPEG、打包
 transcribe.py     tr：指令解析、选字幕轨、字幕转 srt、调 yt-dlp 和 Whisper 子进程
 whisper_job.py    Whisper 转写子进程（只解码需要的那段音频，结果写文件）

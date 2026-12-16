@@ -1227,6 +1227,8 @@ class Runner:
                             await self._forward_tweet(job)
                     else:
                         await self._drop_status(job)
+                    if skip := _skip_note(job.extra):
+                        await self._say(job, "⚠️ " + skip)
                     return
 
             job.lane = "slow"
@@ -1273,19 +1275,20 @@ class Runner:
         """
         if job.tweet is None:
             await self._say(job, f"正在获取 {len(links)} 条帖子…")
-            pairs, skipped = [], 0
+            pairs, failed = [], []
             for link in links:
                 try:
                     pairs.append((link, await tweet.fetch(tweet.parse(link))))
                 except tweet.TweetError as e:
-                    skipped += 1
+                    failed.append([link, str(e)])
                     log.info("task=%s 跳过 %s：%s", job.task_id, link, e)
                 except Exception as e:  # noqa: BLE001
-                    skipped += 1
+                    failed.append([link, f"{type(e).__name__}: {e}"])
                     log.warning("task=%s 跳过 %s：%s", job.task_id, link, e)
 
             if not pairs:
-                raise tweet.TweetError(f"{skipped} 条帖子全部取不到。")
+                raise tweet.TweetError(
+                    f"{len(failed)} 条帖子全部取不到：\n" + _fail_lines(failed))
 
             take, rest = tweet.split_batch(pairs)
             rest_done = bool((job.extra or {}).get("rest_done"))
@@ -1300,12 +1303,16 @@ class Runner:
                 job.extra = {**(job.extra or {}), "rest_done": True}
                 await db.update_task(job.task_id, extra=json.dumps(job.extra))
 
-            job.extra, media = tweet.plan_batch([t for _, t in take], skipped,
+            job.extra, media = tweet.plan_batch([t for _, t in take],
                                                 show=job.prefs.tweet_show(),
                                                 ui=job.prefs.ui(),
                                                 layout=job.prefs.card_layout)
             if rest_done:
                 job.extra = {**job.extra, "rest_done": True}
+            if failed:
+                # 只告诉本人，不进内容：内容可能被 fw 到频道
+                job.extra = {**job.extra, "failed": failed,
+                             "sent": len(take) + len(rest)}
             job.tweet = tweet.Tweet(
                 id=take[0][1].id, name="", screen_name="", text="", media=media)
 
@@ -1491,6 +1498,8 @@ class Runner:
             elif not await self._bot_forward_tweet(job, relayed=True):
                 await self._forward_from_relay(job)
 
+        if skip := _skip_note(job.extra):
+            note = "\n\n".join(x for x in (note, skip) if x)
         if note:
             await self._say(job, "⚠️ " + note)
         elif not job.forward_to:
@@ -1590,6 +1599,22 @@ class Runner:
                 f"{streamer.human_size(done)}/{streamer.human_size(total)} · "
                 f"{streamer.human_size(int(speed))}/s · 剩余 {_dur(eta)}")
         self._keep(self._say(job, text))
+
+
+def _fail_lines(failed: list) -> str:
+    return "\n".join(f"• {link}\n  {why}" for link, why in failed)
+
+
+def _skip_note(extra: Optional[dict]) -> str:
+    """合并推文里有几条没取到时，发给本人的说明（带链接和原因）。
+
+    这段话不进发出去的内容，fw 到频道的那份只有取到的那几条。
+    """
+    failed = (extra or {}).get("failed")
+    if not failed:
+        return ""
+    return (f"其中 {len(failed)} 条没取到，已发出其余 {extra.get('sent', '')} 条：\n"
+            + _fail_lines(failed))
 
 
 def _dur(sec: float) -> str:

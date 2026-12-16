@@ -21,12 +21,26 @@ import os
 import re
 from dataclasses import dataclass, field, replace
 from typing import Any, Optional
+from urllib.parse import parse_qs, urlparse
 
 from streamer import WebMedia
 
 log = logging.getLogger("tweet")
 
 FXTWITTER_API = os.getenv("FXTWITTER_API", "https://api.fxtwitter.com").rstrip("/")
+VXTWITTER_API = os.getenv("VXTWITTER_API", "https://api.vxtwitter.com").rstrip("/")
+FIXUPX_HOST = os.getenv("FIXUPX_HOST", "fixupx.com").strip()
+
+# 取帖子数据的来源，按顺序尝试，前一个取不到才问下一个：
+#   vx      vxTwitter API。敏感帖照样能取、最快；视频只给一个 mp4（常是 720p）
+#   fx      FxTwitter API。视频各码率都给、能挑最高画质，但 X 标成敏感内容的帖子
+#           几乎一律返回 tombstone「unavailable」
+#   fixupx  FixupX（FxEmbed）给 Telegram 看的嵌入页，从 og 标签里读。兜底用：
+#           多图只认得前 4 张（拼图），视频没有时长
+# 2026-12 拿 60 条近期链接实测：有效的 48 条 vx 全取到（中位 0.36s），fx 只取到 3 条，
+# fixupx 48 条都取到但 3 条多图帖缺图。所以默认 vx 第一。
+TWEET_SOURCES = [x.strip().lower() for x in
+                 os.getenv("TWEET_SOURCES", "vx,fx,fixupx").split(",") if x.strip()]
 LINK_TEXT = "原帖链接"
 
 # 呈现方式：
@@ -105,6 +119,10 @@ class TweetError(RuntimeError):
     """可以直接展示给用户的失败原因。"""
 
 
+class TweetGone(TweetError):
+    """帖子本身的状态（删除、冻结、受保护、屏蔽），换一家来源也取不到。"""
+
+
 # ------------------------------------------------------------------ 链接识别
 
 # 认这些域名：x.com、twitter.com，以及各家修复嵌入的镜像
@@ -180,7 +198,7 @@ _TOMBSTONE = {
     "suspended": "发帖账号已被冻结。",
     "private": "这是受保护账号的帖子，无法读取。",
     "blocked": "帖子不可见（作者屏蔽）。",
-    "unavailable": "帖子暂时不可用。",
+    "unavailable": "帖子不可用（可能被标为敏感内容，或已删除）。",
 }
 
 
@@ -192,12 +210,17 @@ def parse_payload(data: Any) -> Tweet:
     code = data.get("code")
     st = data.get("status")
 
-    if code == 404 or (code != 200 and not st):
-        raise TweetError("帖子不存在，或已被删除。")
-    if code == 401:
-        raise TweetError("这是受保护账号的帖子，无法读取。")
+    # tombstone 先看：敏感帖也是 code 404 + reason "unavailable"，不能一律当成删除
     if isinstance(st, dict) and st.get("type") == "tombstone":
-        raise TweetError(_TOMBSTONE.get(st.get("reason"), "帖子不可用。"))
+        reason = st.get("reason")
+        err = TweetGone if reason in ("deleted", "suspended", "private", "blocked") \
+            else TweetError
+        raise err(_TOMBSTONE.get(reason, "帖子不可用。"))
+    if code == 404 or (code != 200 and not st):
+        # 不带 tombstone 的 404 是真没了（实测别家也都取不到），不再往下问
+        raise TweetGone("帖子不存在，或已被删除。")
+    if code == 401:
+        raise TweetGone("这是受保护账号的帖子，无法读取。")
     if code != 200 or not isinstance(st, dict):
         raise TweetError(f"FxTwitter 返回错误 {code}：{data.get('message', '')}".rstrip("："))
 
@@ -306,21 +329,147 @@ async def close() -> None:
     _session = None
 
 
-async def fetch(ref: TweetRef) -> Tweet:
-    url = f"{FXTWITTER_API}/2/status/{ref.id}"
+async def _get(url: str, source: str, as_json: bool = True) -> Any:
     try:
         http = await _api_session()
-        async with http.get(url) as r:
+        # 嵌入页只对爬虫 UA 输出 og 标签，对浏览器是跳转到 x.com
+        headers = None if as_json else {"User-Agent": "TelegramBot (like TwitterBot)"}
+        async with http.get(url, headers=headers, allow_redirects=False) as r:
             try:
-                data = await r.json(content_type=None)
+                return await (r.json(content_type=None) if as_json else r.text())
             except Exception as e:  # noqa: BLE001
                 raise TweetError(
-                    f"FxTwitter 返回了无法解析的内容（HTTP {r.status}）。") from e
+                    f"{source} 返回了无法解析的内容（HTTP {r.status}）。") from e
     except TweetError:
         raise
     except Exception as e:  # noqa: BLE001
-        raise TweetError(f"连接 FxTwitter 失败：{type(e).__name__}") from e
-    return parse_payload(data)
+        raise TweetError(f"连接 {source} 失败：{type(e).__name__}") from e
+
+
+async def _from_fx(ref: TweetRef) -> Tweet:
+    return parse_payload(
+        await _get(f"{FXTWITTER_API}/2/status/{ref.id}", "FxTwitter"))
+
+
+async def _from_vx(ref: TweetRef) -> Tweet:
+    return parse_vx_payload(
+        await _get(f"{VXTWITTER_API}/{ref.user}/status/{ref.id}", "vxTwitter"))
+
+
+async def _from_fixupx(ref: TweetRef) -> Tweet:
+    return parse_embed_html(
+        await _get(f"https://{FIXUPX_HOST}/{ref.user}/status/{ref.id}", "FixupX",
+                   as_json=False), ref.id)
+
+
+_SOURCES = {"vx": ("vxTwitter", _from_vx), "fx": ("FxTwitter", _from_fx),
+            "fixupx": ("FixupX", _from_fixupx)}
+
+
+async def fetch(ref: TweetRef) -> Tweet:
+    """按 TWEET_SOURCES 的顺序问，谁先取到用谁。
+
+    哪家说帖子本身没了（删除、冻结、受保护）就不再往下问。
+    全都失败时优先报 FxTwitter 的原因，它的错误信息最具体。
+    """
+    errors: dict[str, TweetError] = {}
+    for key in TWEET_SOURCES:
+        if key not in _SOURCES:
+            continue
+        name, get = _SOURCES[key]
+        try:
+            tw = await get(ref)
+        except TweetGone:
+            raise
+        except TweetError as e:
+            errors[key] = e
+            continue
+        if errors:
+            log.info("%s 由 %s 取到（前面失败：%s）", ref.id, name,
+                     "；".join(f"{_SOURCES[k][0]} {e}" for k, e in errors.items()))
+        return tw
+    if not errors:
+        raise TweetError("没有可用的数据来源，检查 TWEET_SOURCES。")
+    log.info("%s 各家都取不到：%s", ref.id,
+             "；".join(f"{_SOURCES[k][0]} {e}" for k, e in errors.items()))
+    raise errors.get("fx") or next(iter(errors.values()))
+
+
+def parse_vx_payload(data: Any) -> Tweet:
+    """把 vxTwitter 的 JSON 变成 Tweet。纯函数，不碰网络。
+
+    vxTwitter 只给每个视频一个 mp4 地址、不给文件大小，所以 size 留 0，
+    需要时由 fill_sizes 去 HEAD。
+    """
+    if not isinstance(data, dict) or not data.get("tweetID"):
+        raise TweetError("vxTwitter 返回了无法识别的数据。")
+    media: list[WebMedia] = []
+    for it in data.get("media_extended") or []:
+        if not isinstance(it, dict) or not it.get("url"):
+            continue
+        kind, url = it.get("type"), it["url"]
+        size = it.get("size") or {}
+        w, h = int(size.get("width") or 0), int(size.get("height") or 0)
+        if kind == "image":
+            media.append(WebMedia("photo", _best_photo(url), w, h))
+        elif kind in ("video", "gif"):
+            media.append(WebMedia(kind, url, w, h,
+                                  float(it.get("duration_millis") or 0) / 1000,
+                                  it.get("thumbnail_url")))
+    screen = str(data.get("user_screen_name") or "")
+    return Tweet(
+        id=str(data["tweetID"]),
+        name=str(data.get("user_name") or screen),
+        screen_name=screen,
+        text=str(data.get("text") or ""),
+        media=media,
+    )
+
+
+_META_RE = re.compile(r'<meta property="([a-z:_]+)" content="([^"]*)"')
+_TITLE_RE = re.compile(r"^(.*) \(@(\w{1,15})\)$", re.S)
+
+
+def parse_embed_html(page: str, tweet_id: str) -> Tweet:
+    """从 FxEmbed 嵌入页（fixupx.com 等）的 og 标签里读出 Tweet。纯函数。
+
+    局限：多图是一张拼图，地址里只带前 4 张的 id；视频只有一个、没有时长。
+    """
+    meta: dict[str, list[str]] = {}
+    for k, v in _META_RE.findall(page or ""):
+        meta.setdefault(k, []).append(html.unescape(v))
+    first = lambda k: (meta.get(k) or [""])[0]          # noqa: E731
+    if f"/status/{tweet_id}" not in first("og:url"):
+        if "exist" in first("og:description"):
+            raise TweetError("帖子不存在，或已被删除。")
+        raise TweetError("FixupX 返回的页面里没有这条帖子。")
+
+    m = _TITLE_RE.match(first("og:title"))
+    name, screen = (m.group(1), m.group(2)) if m else (first("og:title"), "")
+    text = re.sub(r"<br\s*/?>\n?", "\n", first("og:description"))
+
+    media: list[WebMedia] = []
+    w, h = int(first("og:video:width") or 0), int(first("og:video:height") or 0)
+    for v in meta.get("og:video") or []:
+        url = (parse_qs(urlparse(v).query).get("url") or [v])[0]
+        kind = "gif" if "/tweet_video/" in url else "video"
+        thumb = first("og:image") or None
+        media.append(WebMedia(kind, url, w, h, 0.0, thumb))
+    if not media:
+        img = first("og:image")
+        mo = re.match(r"https://mosaic\.[\w.]+/\w+/\d+/(.+)$", img)
+        if mo:
+            for mid in mo.group(1).split("/"):
+                media.append(WebMedia("photo", _best_photo(
+                    f"https://pbs.twimg.com/media/{mid}.jpg")))
+        elif "/media/" in img:
+            url = re.sub(r"^https://pbs\.[\w.]+/", "https://pbs.twimg.com/", img)
+            media.append(WebMedia("photo", _best_photo(url),
+                                  int(first("og:image:width") or 0),
+                                  int(first("og:image:height") or 0)))
+        # 其余（头像 profile_images 之类）是纯文字帖的占位图，不算媒体
+    return Tweet(id=tweet_id, name=name or screen, screen_name=screen,
+                 text=text, media=media)
 
 
 # ------------------------------------------------------------------ 组装
@@ -491,7 +640,6 @@ def needs_relay(tw: Tweet, extra: dict | None = None) -> str | None:
 # ------------------------------------------------------------------ 多条合并
 
 ALBUM_MAX = 10          # Telegram 相册上限
-SKIP_NOTE = "⚠️ 其中 {n} 条未能取到"
 
 
 def _label(start: int, count: int) -> str:
@@ -522,7 +670,7 @@ def _fair_caps(lengths: list[int], budget: int) -> list[int]:
 
 
 def build_batch_html(entries: list[tuple], limit: int,
-                     skipped: int = 0, show: Show = SHOW_ALL) -> tuple[str, bool]:
+                     show: Show = SHOW_ALL) -> tuple[str, bool]:
     """把多条推文拼成一条消息的说明文字。
 
     entries 是 [(Tweet, label)]，label 是这条推文的媒体在相册里的位置
@@ -559,12 +707,10 @@ def build_batch_html(entries: list[tuple], limit: int,
     links = [LINK_TEXT + (f" {l}" if l else "") + (f" · {t}" if t else "")
              for l, t in zip(labels, tags)] if show.source else []
 
-    note = SKIP_NOTE.format(n=skipped) if skipped else ""
-
-    n_lines = sum(shown) + len(links) + (1 if note else 0)
+    n_lines = sum(shown) + len(links)
     fixed = (sum(utf16_len(h) for h in heads)
              + sum(utf16_len(x) for x in links)
-             + utf16_len(note) + _sign_len(show, n_lines > 0)
+             + _sign_len(show, n_lines > 0)
              + max(n_lines - 1, 0)                      # 行间换行
              + sum(1 for h, t in zip(heads, texts) if h and t))  # 前缀与正文之间的空格
     caps = _fair_caps([utf16_len(t) for t in texts], limit - fixed)
@@ -591,8 +737,6 @@ def build_batch_html(entries: list[tuple], limit: int,
             if tag:
                 line += f" · {esc(tag)}"
             parts.append(line)
-    if note:
-        parts.append(esc(note))
     return _with_sign(parts, show), fixed <= limit
 
 
@@ -612,18 +756,21 @@ def split_batch(pairs: list[tuple]) -> tuple[list[tuple], list[tuple]]:
     return take, []
 
 
-def plan_batch(tws: list, skipped: int = 0, show: Show = SHOW_ALL,
+def plan_batch(tws: list, show: Show = SHOW_ALL,
                ui: str = "classic", layout: str = "compact") -> tuple[dict, list]:
-    """多条推文合并，ui 同 plan。合并的结果在卡片样式下一律用卡片。"""
-    extra, media, entries = _plan_batch_classic(tws, skipped, show)
+    """多条推文合并，ui 同 plan。合并的结果在卡片样式下一律用卡片。
+
+    取不到的那几条不在这里提：这份内容可能被 fw 到频道，
+    失败说明只发给本人（见 taskqueue 的 _skip_note）。
+    """
+    extra, media, entries = _plan_batch_classic(tws, show)
     if ui in ("rich", "merged"):
-        extra.update(rich_overlay(entries, extra, show, album=True, skipped=skipped,
+        extra.update(rich_overlay(entries, extra, show, album=True,
                                   merged=ui == "merged", layout=layout))
     return extra, media
 
 
-def _plan_batch_classic(tws: list, skipped: int,
-                        show: Show) -> tuple[dict, list, list]:
+def _plan_batch_classic(tws: list, show: Show) -> tuple[dict, list, list]:
     """规划一条合并消息，返回 (落库用的描述, 按顺序排好的媒体列表)。
 
     合并必然走 media 逻辑：一条消息只能有一个链接预览，装不下多条推文的媒体。
@@ -637,15 +784,15 @@ def _plan_batch_classic(tws: list, skipped: int,
     base = {"kind": "tweet", "batch": True,
             "url": tws[0].url, "preview_url": tws[0].preview_url}
     if not media:
-        body, _ = build_batch_html(entries, TEXT_LIMIT, skipped, show)
+        body, _ = build_batch_html(entries, TEXT_LIMIT, show)
         if not body:        # 开关全关也不能发空消息
-            body, _ = build_batch_html(entries, TEXT_LIMIT, skipped, LINK_ONLY)
+            body, _ = build_batch_html(entries, TEXT_LIMIT, LINK_ONLY)
         return {**base, "mode": "text", "html": body, "caption": False}, [], entries
 
-    cap, fits = build_batch_html(entries, CAPTION_LIMIT, skipped, show)
+    cap, fits = build_batch_html(entries, CAPTION_LIMIT, show)
     if fits:
         return {**base, "mode": "media", "html": cap, "caption": True}, media, entries
-    body, _ = build_batch_html(entries, TEXT_LIMIT, skipped, show)
+    body, _ = build_batch_html(entries, TEXT_LIMIT, show)
     return {**base, "mode": "media_long", "html": body, "caption": False}, media, entries
 
 
@@ -734,7 +881,7 @@ def card_items(entries: list[tuple], show: Show) -> list[dict]:
 CARD_LAYOUTS = ("compact", "quote")
 
 
-def card_html(entries: list[tuple], show: Show, skipped: int = 0,
+def card_html(entries: list[tuple], show: Show,
               layout: str = "compact") -> str:
     """卡片（D）的富文本 HTML。什么都不显示时返回空串，调用方不发卡片。
 
@@ -753,8 +900,6 @@ def card_html(entries: list[tuple], show: Show, skipped: int = 0,
                      f"{_paras(it['more'])}</details>")
         blocks.append(f"<blockquote>{part}</blockquote>" if layout == "quote" else part)
     body = "".join(blocks)
-    if skipped:
-        body += f"<p>{esc(SKIP_NOTE.format(n=skipped))}</p>"
     rows = link_rows(entries, show, card=True)
     if body and rows:
         body += "<hr/>"
@@ -769,17 +914,16 @@ def card_html(entries: list[tuple], show: Show, skipped: int = 0,
     return body
 
 
-def merged_spec(entries: list[tuple], show: Show, skipped: int = 0,
+def merged_spec(entries: list[tuple], show: Show,
                 layout: str = "compact") -> dict:
     """合一样式要的文字部分（媒体在发送时按推文的媒体现做）。可 JSON 化。"""
     return {"layout": layout, "items": card_items(entries, show),
-            "note": SKIP_NOTE.format(n=skipped) if skipped else "",
             "buttons": link_rows(entries, show, card=True),
             "footer": f"via {SIGN_TEXT}" if show.via and SIGN_TEXT and not SIGN_URL else ""}
 
 
 def rich_overlay(entries: list[tuple], extra: dict, show: Show, *,
-                 album: bool, skipped: int = 0, merged: bool = False,
+                 album: bool, merged: bool = False,
                  layout: str = "compact") -> dict:
     """在经典描述上叠加的字段。
 
@@ -795,15 +939,15 @@ def rich_overlay(entries: list[tuple], extra: dict, show: Show, *,
     # 预览和纯文字是一条普通消息，挂得了按钮
     if len(entries) > 1 or (album and mode not in ("text", "preview")):
         if len(entries) > 1:
-            fb, _ = build_batch_html(entries, TEXT_LIMIT, skipped, show)
-            fb = fb or build_batch_html(entries, TEXT_LIMIT, skipped, LINK_ONLY)[0]
+            fb, _ = build_batch_html(entries, TEXT_LIMIT, show)
+            fb = fb or build_batch_html(entries, TEXT_LIMIT, LINK_ONLY)[0]
         else:
             fb = _text_html(entries[0][0], show)
-        out = {"ui": "card", "card": card_html(entries, show, skipped, layout),
+        out = {"ui": "card", "card": card_html(entries, show, layout),
                "fallback_html": fb}
         if merged and mode != "text":
             # 合一：整条一条富文本；发不出去时照「卡片」发（相册 + 卡片）
-            out.update(ui="merged", merged=merged_spec(entries, show, skipped, layout))
+            out.update(ui="merged", merged=merged_spec(entries, show, layout))
         return out
 
     tw = entries[0][0]

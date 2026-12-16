@@ -210,8 +210,6 @@ def merged_message(extra: dict, media: list) -> InputRichMessage:
             blocks.append(InputRichBlockBlockQuotation(blocks=item))
         else:
             blocks += item
-    if spec.get("note"):
-        blocks.append(InputRichBlockParagraph(text=spec["note"]))
     if len(blocks) > 1 and spec.get("buttons"):
         blocks.append(InputRichBlockDivider())      # 文字和按钮之间一条线
     for row in spec.get("buttons") or []:

@@ -246,8 +246,162 @@ def test_tombstone(reason, frag):
     assert frag in str(ei.value)
 
 
-def test_404_and_401():
+def test_sensitive_tombstone_is_not_final():
+    """敏感帖 FxTwitter 给 404 + tombstone unavailable，不能当成删除，要能回退。"""
+    p = {"code": 404, "status": {"type": "tombstone", "reason": "unavailable"}}
+    with pytest.raises(TweetError) as ei:
+        tweet.parse_payload(p)
+    assert not isinstance(ei.value, tweet.TweetGone) and "敏感" in str(ei.value)
+    p["status"]["reason"] = "deleted"
+    with pytest.raises(tweet.TweetGone):
+        tweet.parse_payload(p)
+
+
+VX = {"tweetID": "7", "user_name": "清泉", "user_screen_name": "bolt", "text": "真实",
+      "media_extended": [
+          {"type": "image", "url": "https://pbs.twimg.com/media/X.jpg",
+           "size": {"width": 1280, "height": 960}},
+          {"type": "video", "url": "https://video.twimg.com/v.mp4", "duration_millis": 4500,
+           "thumbnail_url": "https://pbs.twimg.com/t.jpg", "size": {"width": 720, "height": 1280}},
+          {"type": "gif", "url": "https://video.twimg.com/g.mp4", "size": {}},
+      ]}
+
+
+def test_parse_vx_payload():
+    t = tweet.parse_vx_payload(VX)
+    assert (t.id, t.name, t.screen_name, t.text) == ("7", "清泉", "bolt", "真实")
+    assert [m.kind for m in t.media] == ["photo", "video", "gif"]
+    assert t.media[0].url.endswith("name=4096x4096") and t.media[0].width == 1280
+    assert t.media[1].duration == 4.5 and t.media[1].thumb_url
+    with pytest.raises(TweetError):
+        tweet.parse_vx_payload({"code": 404})
+
+
+class FakeGet:
+    def __init__(self, routes):
+        self.routes, self.urls = routes, []
+
+    def get(self, url, headers=None, allow_redirects=True):
+        self.urls.append(url)
+        data = next(v for k, v in self.routes.items() if k in url)
+
+        class R:
+            status = 200
+
+            async def json(self_, content_type=None):
+                if isinstance(data, Exception):
+                    raise data
+                return data
+
+            async def text(self_):
+                if isinstance(data, Exception):
+                    raise data
+                return data
+
+            async def __aenter__(self_):
+                return self_
+
+            async def __aexit__(self_, *a):
+                pass
+        return R()
+
+
+def _route(monkeypatch, routes, order="vx,fx,fixupx"):
+    fake = FakeGet(routes)
+
+    async def sess():
+        return fake
+    monkeypatch.setattr(tweet, "_api_session", sess)
+    monkeypatch.setattr(tweet, "TWEET_SOURCES", order.split(","))
+    return fake
+
+
+FX_SENSITIVE = {"code": 404, "status": {"type": "tombstone", "reason": "unavailable"}}
+EMBED = """<meta property="og:url" content="https://x.com/bolt/status/77"/>
+<meta property="og:image" content="https://mosaic.fxtwitter.com/jpeg/77/AAA/BBB/CCC/DDD"/>
+<meta property="og:title" content="清泉 &amp; 陳 (@bolt)"/>
+<meta property="og:description" content="第一行<br>
+第二行 &lt;3"/>"""
+
+
+@pytest.mark.asyncio
+async def test_fetch_vx_first(monkeypatch):
+    fake = _route(monkeypatch, {"vxtwitter": VX, "fxtwitter": FX_SENSITIVE})
+    t = await tweet.fetch(tweet.parse("https://x.com/bolt/status/77"))
+    assert t.screen_name == "bolt" and len(t.media) == 3
+    assert fake.urls == ["https://api.vxtwitter.com/bolt/status/77"], "第一家取到就不问别家"
+
+
+@pytest.mark.asyncio
+async def test_fetch_falls_through_to_fixupx(monkeypatch):
+    fake = _route(monkeypatch, {"vxtwitter": ValueError("cloudflare html"),
+                                "fxtwitter": FX_SENSITIVE, "fixupx": EMBED})
+    t = await tweet.fetch(tweet.parse("https://x.com/bolt/status/77"))
+    assert t.name == "清泉 & 陳" and len(t.media) == 4
+    assert fake.urls[-1] == "https://fixupx.com/bolt/status/77"
+
+
+@pytest.mark.asyncio
+async def test_fetch_custom_order(monkeypatch):
+    fake = _route(monkeypatch, {"vxtwitter": VX, "fxtwitter": FX_SENSITIVE},
+                  order="fx,vx")
+    await tweet.fetch(tweet.parse("https://x.com/bolt/status/77"))
+    assert ["fxtwitter" in fake.urls[0], "vxtwitter" in fake.urls[1]] == [True, True]
+
+
+@pytest.mark.asyncio
+async def test_fetch_stops_when_gone(monkeypatch):
+    fake = _route(monkeypatch, {
+        "vxtwitter": ValueError("cloudflare html"),
+        "fxtwitter": {"code": 404, "status": {"type": "tombstone", "reason": "deleted"}},
+        "fixupx": EMBED})
+    with pytest.raises(tweet.TweetGone, match="删除"):
+        await tweet.fetch(tweet.parse("https://x.com/bolt/status/77"))
+    assert not any("fixupx" in u for u in fake.urls)
+
+
+@pytest.mark.asyncio
+async def test_fetch_all_fail_reports_fx_reason(monkeypatch):
+    _route(monkeypatch, {"vxtwitter": ValueError("cloudflare html"),
+                         "fxtwitter": FX_SENSITIVE, "fixupx": "<html></html>"})
+    with pytest.raises(TweetError, match="敏感"):
+        await tweet.fetch(tweet.parse("https://x.com/bolt/status/77"))
+
+
+def test_parse_embed_mosaic_and_text():
+    t = tweet.parse_embed_html(EMBED, "77")
+    assert (t.name, t.screen_name, t.text) == ("清泉 & 陳", "bolt", "第一行\n第二行 <3")
+    assert [m.url for m in t.media][:1] == \
+        ["https://pbs.twimg.com/media/AAA?format=jpg&name=4096x4096"]
+
+
+def test_parse_embed_single_photo_video_and_text_only():
+    one = ('<meta property="og:url" content="https://x.com/a/status/9"/>'
+           '<meta property="og:image" content="https://pbs.fxtwitter.com/media/Z.png?name=orig"/>'
+           '<meta property="og:title" content="A (@a)"/>')
+    assert tweet.parse_embed_html(one, "9").media[0].url == \
+        "https://pbs.twimg.com/media/Z?format=png&name=4096x4096"
+    vid = ('<meta property="og:url" content="https://x.com/a/status/9"/>'
+           '<meta property="og:video" content="https://api.fxtwitter.com/2/go?url='
+           'https%3A%2F%2Fvideo.twimg.com%2Fv%2F1.mp4%3Ftag%3D14"/>'
+           '<meta property="og:video:width" content="1080"/>'
+           '<meta property="og:image" content="https://pbs.twimg.com/amplify_video_thumb/1/x.jpg"/>'
+           '<meta property="og:title" content="A (@a)"/>')
+    m = tweet.parse_embed_html(vid, "9").media
+    assert len(m) == 1 and m[0].kind == "video" and m[0].width == 1080
+    assert m[0].url == "https://video.twimg.com/v/1.mp4?tag=14"
+    txt = ('<meta property="og:url" content="https://x.com/a/status/9"/>'
+           '<meta property="og:image" content="https://pbs.twimg.com/profile_images/1/a.jpg"/>'
+           '<meta property="og:title" content="A (@a)"/>')
+    assert tweet.parse_embed_html(txt, "9").media == [], "头像占位不算媒体"
+    gone = ('<meta property="og:title" content="FixupX"/>'
+            '<meta property="og:description" content="Sorry, that post doesn&#x27;t exist :("/>')
     with pytest.raises(TweetError, match="不存在"):
+        tweet.parse_embed_html(gone, "9")
+
+
+def test_404_and_401():
+    with pytest.raises(tweet.TweetGone, match="不存在"):
         tweet.parse_payload({"code": 404, "status": None})
     with pytest.raises(TweetError, match="受保护"):
         tweet.parse_payload({"code": 401, "status": {"type": "status"}})
@@ -1482,14 +1636,6 @@ def test_batch_all_text_only_becomes_text_message():
     assert extra["mode"] == "text" and media == []
 
 
-def test_batch_skip_note():
-    extra, _ = tweet.plan_batch([_tw_with(1)], skipped=2)
-    assert "其中 2 条未能取到" in _plain(extra["html"])
-
-
-def test_batch_no_note_when_nothing_skipped():
-    extra, _ = tweet.plan_batch([_tw_with(1)])
-    assert "未能取到" not in extra["html"]
 
 
 def test_batch_escapes_and_signature(monkeypatch):
@@ -1624,8 +1770,11 @@ async def test_batch_skips_failed_and_notes_it(qdb, monkeypatch):
     await r._run_tweet(taskqueue.Job(tid, 42, link, 9, 5), "fast")
 
     cap = r.bot.calls[0][1][0].caption
-    assert "其中 1 条未能取到" in cap
+    assert "取到" not in cap, "失败说明不进内容：这份可能被 fw 到频道"
     assert cap.count("原帖链接") == 2
+    note = r.said[-1]
+    assert "其中 1 条没取到" in note and "https://x.com/u/status/22" in note
+    assert "帖子已被删除" in note
 
 
 @pytest.mark.asyncio
@@ -1639,8 +1788,9 @@ async def test_batch_all_failed_is_fatal(qdb, monkeypatch):
     r = _runner()
     link = "https://x.com/u/status/11 https://x.com/u/status/22"
     tid = await qdb.add_task(42, link, 9, 5)
-    with pytest.raises(tweet.TweetError, match="全部取不到"):
+    with pytest.raises(tweet.TweetError, match="全部取不到") as ei:
         await r._run_tweet(taskqueue.Job(tid, 42, link, 9, 5), "fast")
+    assert "https://x.com/u/status/22" in str(ei.value) and "没了" in str(ei.value)
 
 
 @pytest.mark.asyncio
