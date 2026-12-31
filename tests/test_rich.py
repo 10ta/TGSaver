@@ -1,4 +1,5 @@
 """说明样式「按钮卡片」：单媒体 / 预览 / 纯文字挂按钮（C），相册后跟富文本卡片（D）。"""
+import json
 import os
 import sys
 from pathlib import Path
@@ -501,12 +502,51 @@ async def test_direct_merged_failure_falls_back_to_album_and_card():
     assert bot.calls[1][1][1].html, "退回的是 HTML 卡片"
 
 
+class RelayBot(Bot):
+    """中转频道里：7 是图片，8 是视频，9 是动图，10 是文件。"""
+
+    async def forward_message(self, *a, **kw):
+        self._rec("forward", *a, **kw)
+        mid, f = a[2], SimpleNamespace(file_id=f"F{a[2]}", width=640, height=360, duration=3)
+        return SimpleNamespace(message_id=mid + 100,
+                               photo=[SimpleNamespace(file_id="small"), f] if mid == 7 else None,
+                               video=f if mid == 8 else None,
+                               animation=f if mid == 9 else None)
+
+    async def delete_messages(self, *a, **kw):
+        self._rec("delete", *a, **kw)
+
+
 @pytest.mark.asyncio
-async def test_relay_merged_becomes_album_and_card():
-    bot = Bot()
+async def test_relay_merged_is_one_message():
+    """媒体走了中转也还是一条：用 file_id 发，转发的副本删掉；fw 再发一次不重复转发。"""
+    bot = RelayBot()
+    extra = tweet.plan(_mix(), mode="media", ui="merged")
+    assert await sender.deliver_tweet(bot, -100, [7, 8, 9], extra, 9, 5) == 1
+    assert bot.names() == ["forward"] * 3 + ["delete", "rich"]
+    assert bot.calls[3][1] == (-100, [107, 108, 109])
+    b = bot.calls[4][1][1].blocks[0].blocks
+    assert [type(x) for x in b] == [InputRichBlockPhoto, InputRichBlockVideo,
+                                    InputRichBlockAnimation]
+    assert [b[0].photo.media, b[1].video.media, b[2].animation.media] == ["F7", "F8", "F9"]
+    json.dumps(extra)       # 会跟着任务落库
+    await sender.deliver_tweet(bot, -100, [7, 8, 9], extra, 77, None)
+    assert bot.names()[5:] == ["rich"]
+
+
+@pytest.mark.asyncio
+async def test_relay_merged_falls_back_to_album_and_card():
     extra = tweet.plan(_tw(n=2), mode="media", ui="merged")
-    await sender.deliver_tweet(bot, -100, [7, 8], extra, 9, 5)
+    bot = RelayBot()
+    await sender.deliver_tweet(bot, -100, [7, 10], dict(extra), 9, 5)
+    assert bot.names() == ["forward", "forward", "delete", "copies", "rich"]
+    assert bot.calls[2][1] == (-100, [107, 110]), "失败了副本也要删"
+    bot = Bot()             # 不能转发
+    await sender.deliver_tweet(bot, -100, [7, 8], dict(extra), 9, 5)
     assert bot.names() == ["copies", "rich"] and bot.calls[1][1][1].html
+    bot = RelayBot()        # 相册被拆开过：照旧逐条
+    await sender.deliver_tweet(bot, -100, [7, 8], {**extra, "split": True}, 9, 5)
+    assert "forward" not in bot.names()
 
 
 def test_ui_style_cycle_and_migration():

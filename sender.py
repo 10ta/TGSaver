@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import asdict
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramRetryAfter
@@ -33,6 +34,8 @@ from aiogram.types import (
     RichMessageButton,
     RichTextBold,
 )
+
+from streamer import WebMedia
 
 log = logging.getLogger("send")
 
@@ -167,7 +170,7 @@ CARD_UIS = ("card", "merged")      # 相册不带说明、文字走卡片的两�
 
 
 def _media_block(m):
-    """推文媒体 → 富文本媒体块。和相册一样把 URL 交给 Telegram 自己拉。"""
+    """推文媒体 → 富文本媒体块。m.url 是网址（Telegram 自己拉）或 bot 的 file_id。"""
     if m.kind == "photo":
         return InputRichBlockPhoto(photo=InputMediaPhoto(media=m.url))
     dims = {"width": m.width or None, "height": m.height or None,
@@ -221,6 +224,49 @@ def merged_message(extra: dict, media: list) -> InputRichMessage:
     return InputRichMessage(blocks=blocks)
 
 
+async def _send_merged(bot: Bot, to_chat: int, extra: dict, media: list,
+                       reply_to=None) -> bool:
+    """发合一。不成（客户端 / 接口不认、URL 被拒……）返回 False，由调用方照「卡片」发，
+    这时用户还什么都没收到，不会重复。"""
+    try:
+        await bot.send_rich_message(to_chat, merged_message(extra, media),
+                                    reply_parameters=reply_params(reply_to))
+        return True
+    except TelegramRetryAfter:
+        raise
+    except Exception as e:  # noqa: BLE001
+        log.info("合一发送失败，改为相册 + 卡片: %s", e)
+        return False
+
+
+async def _relay_media(bot: Bot, relay: int, ids: list[int]) -> list[WebMedia]:
+    """中转频道里的媒体换成 bot 能用的 file_id；拿不全返回空列表。
+
+    那些消息是 user 账号发的，copy 又只返回消息 id。转发会返回整条消息，
+    里面有 file_id，所以在中转频道里原地转发一次，拿到就删掉副本。
+    """
+    media, copies = [], []
+    try:
+        for mid in ids:
+            m = await bot.forward_message(relay, relay, mid, disable_notification=True)
+            copies.append(m.message_id)
+            if m.photo:
+                media.append(WebMedia("photo", m.photo[-1].file_id))
+                continue
+            f = m.animation or m.video      # 都不是（比如文件）就抛错，走退路
+            media.append(WebMedia("gif" if m.animation else "video", f.file_id,
+                                  f.width, f.height, f.duration))
+    except Exception as e:  # noqa: BLE001
+        log.info("取中转媒体的 file_id 失败，合一改为相册 + 卡片: %s", e)
+        media = []
+    if copies:
+        try:
+            await bot.delete_messages(relay, copies)
+        except Exception as e:  # noqa: BLE001
+            log.warning("中转频道里的转发副本没删掉 %s: %s", copies, e)
+    return media
+
+
 async def _send_preview(bot: Bot, to_chat: int, extra: dict, reply_to=None) -> None:
     """一条文字消息 + fxtwitter 链接预览，大图显示在正文上方。
 
@@ -262,17 +308,9 @@ async def send_tweet_direct(bot: Bot, tw, extra: dict, to_chat: int,
     if mode in ("text", "preview"):
         return await _send_textual(bot, to_chat, extra, reply_to)
 
-    if ui == "merged" and tw.media:
-        # 合一：整条一条富文本。不成（客户端 / 接口不认、URL 被拒……）就照「卡片」发，
-        # 这时用户还什么都没收到，不会重复
-        try:
-            await bot.send_rich_message(to_chat, merged_message(extra, tw.media),
-                                        reply_parameters=reply_params(reply_to))
-            return 1
-        except TelegramRetryAfter:
-            raise
-        except Exception as e:  # noqa: BLE001
-            log.info("合一发送失败，改为相册 + 卡片: %s", e)
+    if ui == "merged" and tw.media and await _send_merged(bot, to_chat, extra, tw.media,
+                                                          reply_to):
+        return 1
 
     markup = None
     if ui in CARD_UIS:
@@ -351,8 +389,14 @@ async def deliver_tweet(
         raise DeliverError("中转频道里没有拿到媒体")
 
     album = len(relay_ids) > 1 and not extra.get("split")
-    # 合一要媒体的 URL 或 file_id；慢通道只有中转频道里的消息 id，bot 拿不到
-    # file_id，所以合一在这里退成「卡片」（相册 + 卡片两条）
+    if ui == "merged" and not extra.get("split"):
+        # 带 fw 时同一份要发两次，file_id 存进 extra，不重复转发
+        if "files" not in extra:
+            extra["files"] = [asdict(m) for m in
+                              await _relay_media(bot, relay_channel, relay_ids)]
+        media = [WebMedia(**f) for f in extra["files"]]
+        if media and await _send_merged(bot, to_chat, extra, media, reply_to):
+            return 1
     if ui in CARD_UIS:
         # 中转副本上挂的是经典说明（fw 转发用），复制给用户时去掉，文字走卡片
         n = await deliver(bot, relay_channel, relay_ids, to_chat, reply_to,
