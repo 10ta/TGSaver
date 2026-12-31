@@ -23,6 +23,7 @@ os.environ.setdefault("SECRET_KEY", Fernet.generate_key().decode())
 
 from aiogram.exceptions import TelegramRetryAfter  # noqa: E402
 
+import sender  # noqa: E402
 from taskqueue import Job, Runner  # noqa: E402
 
 
@@ -82,3 +83,22 @@ async def test_rate_limited_final_text_is_sent_after_waiting():
     r, j = runner(bot), job()
     await r._say(j, "❌ 失败")
     assert bot.shown == "❌ 失败" and bot.edits == 2
+
+
+async def test_reply_survives_deleted_request():
+    """搬大文件时用户可能已经删了发链接的那条消息：照样送达、照样有状态消息，不能因此判失败。"""
+    seen = []
+
+    class B:
+        async def copy_message(self, **kw):
+            seen.append(kw["reply_parameters"])
+
+        async def send_message(self, *a, **kw):
+            seen.append(kw["reply_parameters"])
+            return SimpleNamespace(message_id=1)
+
+    r = Runner.__new__(Runner)
+    r.bot = B()
+    await sender.deliver(r.bot, -100, [5], 42, 9, is_album=False)
+    await r._say(Job(1, 42, "l", 42, 9), "处理中")
+    assert [(p.message_id, p.allow_sending_without_reply) for p in seen] == [(9, True)] * 2

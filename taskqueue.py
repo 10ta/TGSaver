@@ -29,7 +29,7 @@ from aiogram.exceptions import (
     TelegramNotFound,
     TelegramRetryAfter,
 )
-from aiogram.types import BufferedInputFile, FSInputFile, ReplyParameters
+from aiogram.types import BufferedInputFile, FSInputFile
 from telethon import utils as tl_utils
 from telethon.errors import FloodWaitError
 from telethon.tl.types import DocumentAttributeFilename
@@ -1513,8 +1513,7 @@ class Runner:
                     if job.status_msg_id is None:
                         m = await self.bot.send_message(
                             job.request_chat_id, text,
-                            reply_parameters=ReplyParameters(
-                                message_id=job.request_msg_id),
+                            reply_parameters=sender.reply_params(job.request_msg_id),
                         )
                         job.status_msg_id = m.message_id
                     else:

@@ -110,3 +110,30 @@ async def test_shutdown_keeps_going_when_a_step_fails(env, monkeypatch):
     fake = FakeBot(fails=0)
     await botmod._shutdown(fake)
     assert env.closed == ["db"] and fake.closed
+
+
+async def test_polling_failure_exits_instead_of_hanging(env, monkeypatch):
+    """aiogram 开始轮询前会再调一次 getMe，那一下断网轮询任务就没了：
+    进程要带着错误退出让 systemd 重启，不能一直等退出信号。"""
+    async def nop(*a, **k):
+        return None
+
+    class Dp:
+        message = SimpleNamespace(outer_middleware=lambda f: None)
+
+        def include_router(self, r):
+            pass
+
+        async def start_polling(self, *a, **k):
+            raise net_error()
+
+    for name in ("_check_relay", "_check_eh"):
+        monkeypatch.setattr(botmod, name, nop)
+    monkeypatch.setattr(botmod.menu, "setup", nop)
+    monkeypatch.setattr(botmod.POOL, "start", nop)
+    monkeypatch.setattr(botmod, "Dispatcher", Dp)
+    monkeypatch.setattr(botmod, "Runner", lambda bot: SimpleNamespace(start=nop, stop=nop))
+    use_bot(monkeypatch, FakeBot(fails=0))
+    with pytest.raises(TelegramNetworkError):
+        await asyncio.wait_for(botmod.main(), 2)
+    assert env.closed == ["db"]

@@ -994,7 +994,12 @@ async def _serve(bot: Bot) -> None:
         dp.start_polling(bot, handle_signals=False,
                          allowed_updates=["message", "callback_query"])
     )
-    await stop.wait()
+    # 轮询自己断了也要退出：开始轮询前 aiogram 会再调一次 getMe，那一下断网它就抛错结束。
+    # 只等退出信号的话进程会一直挂着不响应，systemd 也不会重启
+    await asyncio.wait({poll, asyncio.create_task(stop.wait())},
+                       return_when=asyncio.FIRST_COMPLETED)
+    if poll.done():
+        poll.result()
     log.info("收到退出信号，正在收尾…")
     poll.cancel()
 

@@ -75,12 +75,11 @@ async def deliver(
 
     n = 0
     for i, mid in enumerate(relay_ids):
-        rp = ReplyParameters(message_id=reply_to) if (reply_to and i == 0) else None
         await bot.copy_message(
             chat_id=to_chat,
             from_chat_id=relay_channel,
             message_id=mid,
-            reply_parameters=rp,
+            reply_parameters=reply_params(reply_to if i == 0 else None),
             **({"caption": ""} if remove_caption else {}),
         )
         n += 1
@@ -96,6 +95,7 @@ class UrlRejected(RuntimeError):
 
 
 def reply_params(reply_to):
+    """回复那条消息；它已经被删了就不带回复照发，不能因此发不出去。"""
     return (ReplyParameters(message_id=reply_to, allow_sending_without_reply=True)
             if reply_to else None)
 
