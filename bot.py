@@ -271,8 +271,6 @@ _T_IDRANGE = re.compile(
 
 _N_ONE = re.compile(r"^(\d{1,3})$")
 _N_RANGE = re.compile(r"^(\d{1,3})-(\d{1,3})$")
-# 4 位以上的裸数字：旧写法里的消息 id。现在不认，但要提示新写法
-_OLD_ID = re.compile(r"^\d{4,}(?:-\d{4,})?$")
 
 POS_MAX = 50            # 一个对话最多挑这么多条「第几条」
 ID_RANGE_MAX = 100      # 一个 id 区间最多展开这么多条
@@ -401,41 +399,6 @@ def parse_grab_command(text: str) -> Optional[list[GrabSpec]]:
             return None
         specs.append(GrabSpec(chat, kept, topic))
     return specs
-
-
-def old_syntax_hint(text: str) -> Optional[str]:
-    """认出旧写法并给出新写法。不是旧写法返回 None。"""
-    toks = (text or "").split()
-    if not toks:
-        return None
-    if toks[0].startswith(("@", ">")) and len(toks[0]) > 1:
-        name = toks[0].lstrip("@>")
-        return (f"现在不用 <code>{toks[0]}</code> 这种写法了，"
-                f"改用 <code>t.me/{name}</code> 或 <code>.{name}</code>。")
-    is_tme = bool(_T_TME.match(toks[0]) or _T_TOPIC.match(toks[0]))
-    if is_tme and len(toks) >= 2 and any(_OLD_ID.match(t) for t in toks[1:]):
-        base = toks[0].split("?")[0].rstrip("/")
-        ids = next(t for t in toks[1:] if _OLD_ID.match(t))
-        return ("消息 id 现在写进链接路径里，和普通消息链接一个形状：\n"
-                f"<code>{base}/{ids}</code>\n"
-                "后面跟的数字一律表示「第几条」。")
-    if toks[0].isdigit() and len(toks[0]) >= 6:
-        return (f"对话 id 请写成 <code>-100…</code> 或 "
-                f"<code>t.me/c/{toks[0]}</code> 的形式。")
-    return None
-
-
-GRAB_HELP = (
-    "抓私聊内容，直接发对话地址就行，不用带命令。"
-    "数字永远是「第几条」：\n\n"
-    "<code>t.me/some_bot</code>  第 1 条（最近一条）\n"
-    "<code>t.me/some_bot 1-5</code>  第 1~5 条\n"
-    "<code>t.me/some_bot 1 3 7-9</code>  混着写，按写的顺序\n"
-    "<code>.some_bot 1-5</code>  点号简写\n"
-    "<code>some_bot 1-5</code>  以 bot 结尾的可以不加前缀\n"
-    "<code>.a_bot 1-2 .b_bot 3</code>  多个对话\n\n"
-    "超过一条就拼成相册。一个相册算一条，会往回翻 200 条消息找媒体。"
-)
 
 
 class ScanResult(list):
@@ -575,18 +538,6 @@ async def do_grab(m: Message, specs: list, fw_to: Optional[str] = None) -> None:
     await status.edit_text(f"已找到 {len(links)} 条，{verb}…" + note)
 
 
-@router.message(Command("grab"))
-async def cmd_grab(m: Message, command: CommandObject) -> None:
-    """/grab 保留作为别名，但直接发 `@对话 条数` 更省事。"""
-    if not await _allowed(m):
-        return
-    specs = parse_grab_command(command.args or "")
-    if specs is None:
-        await m.reply(old_syntax_hint(command.args or "") or GRAB_HELP)
-        return
-    await do_grab(m, specs)
-
-
 @router.message(Command("killall"))
 async def cmd_killall(m: Message) -> None:
     """终止所有进行中的任务并清空队列。"""
@@ -606,8 +557,6 @@ async def cmd_killall(m: Message) -> None:
     r = await RUNNER.killall(scope)
 
     parts = [f"已终止 {r['running']} 个进行中、{r['queued']} 个排队中的任务"]
-    if r["files"]:
-        parts.append(f"清理临时文件 {r['files']} 个")
     if r.get("spared"):
         parts.append(f"其他用户的 {r['spared']} 个任务未受影响，继续执行。")
     parts.append("服务继续运行。")
@@ -780,10 +729,6 @@ async def on_text(m: Message) -> None:
     specs = parse_grab_command(text)
     if specs:
         await do_grab(m, specs, fw_to)
-        return
-    hint = old_syntax_hint(text)
-    if hint:
-        await m.reply(hint)
         return
 
     tweets = tweet.find_links(text)

@@ -84,8 +84,7 @@ def summarize(chain: list[tuple[str, bool, str]]) -> str:
 CANCEL_GRACE = 10
 
 
-async def guard(coro: Awaitable[Any], timeout: float, label: str = "",
-                on_activity: Optional[Callable[[], None]] = None) -> Any:
+async def guard(coro: Awaitable[Any], timeout: float, label: str = "") -> Any:
     """运行 coro；超过 timeout 秒没有任何 touch() 就取消它并抛 Stalled。
 
     timeout <= 0 时不看管，直接运行。外面被取消（/killall）时连带取消里面。
@@ -98,8 +97,6 @@ async def guard(coro: Awaitable[Any], timeout: float, label: str = "",
     def bump() -> None:
         nonlocal last
         last = time.monotonic()
-        if on_activity is not None:
-            on_activity()
 
     ctx = contextvars.copy_context()
     ctx.run(_touch.set, bump)

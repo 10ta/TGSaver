@@ -95,7 +95,7 @@ class UrlRejected(RuntimeError):
     """
 
 
-def _rp(reply_to):
+def reply_params(reply_to):
     return (ReplyParameters(message_id=reply_to, allow_sending_without_reply=True)
             if reply_to else None)
 
@@ -108,7 +108,7 @@ async def _send_text(bot: Bot, to_chat: int, html_text: str, reply_to=None,
     # 关掉链接预览：正文里的外链、以及「原文链接」本身都会生成预览卡片，
     # 把消息撑得很长
     await bot.send_message(to_chat, html_text, parse_mode="HTML",
-                           reply_parameters=_rp(reply_to),
+                           reply_parameters=reply_params(reply_to),
                            link_preview_options=_NO_PREVIEW,
                            **({"reply_markup": markup} if markup else {}))
 
@@ -143,7 +143,7 @@ async def send_card(bot: Bot, to_chat: int, extra: dict, reply_to=None) -> int:
     for attempt in (1, 2):
         try:
             await bot.send_rich_message(to_chat, InputRichMessage(html=card),
-                                        reply_parameters=_rp(reply_to))
+                                        reply_parameters=reply_params(reply_to))
             return 1
         except TelegramRetryAfter as e:
             if attempt == 2:
@@ -229,7 +229,7 @@ async def _send_preview(bot: Bot, to_chat: int, extra: dict, reply_to=None) -> N
     """
     await bot.send_message(
         to_chat, _body(extra), parse_mode="HTML",
-        reply_parameters=_rp(reply_to),
+        reply_parameters=reply_params(reply_to),
         **({"reply_markup": keyboard(extra)} if keyboard(extra) else {}),
         # is_disabled 必须显式给 False：不给的话 aiogram 会去取 bot 全局默认值，
         # 哪天全局默认改成禁用预览，这里就会悄悄失效
@@ -237,6 +237,17 @@ async def _send_preview(bot: Bot, to_chat: int, extra: dict, reply_to=None) -> N
             is_disabled=False, url=extra["preview_url"],
             prefer_large_media=True, show_above_text=True),
     )
+
+
+async def _send_textual(bot: Bot, to_chat: int, extra: dict, reply_to=None) -> int:
+    """纯文字和预览两种形态：只有一条文字消息，快慢通道发法一样。"""
+    if extra["mode"] == "preview":
+        await _send_preview(bot, to_chat, extra, reply_to)
+        return 1
+    if extra.get("ui") in CARD_UIS:
+        return await send_card(bot, to_chat, extra, reply_to)
+    await _send_text(bot, to_chat, _body(extra), reply_to, keyboard(extra))
+    return 1
 
 
 async def send_tweet_direct(bot: Bot, tw, extra: dict, to_chat: int,
@@ -248,21 +259,15 @@ async def send_tweet_direct(bot: Bot, tw, extra: dict, to_chat: int,
     超了会报 BadRequest，这里转成 UrlRejected 让调用方回退。
     """
     mode, ui = extra["mode"], extra.get("ui")
-    if mode == "text":
-        if ui in CARD_UIS:
-            return await send_card(bot, to_chat, extra, reply_to)
-        await _send_text(bot, to_chat, _body(extra), reply_to, keyboard(extra))
-        return 1
-    if mode == "preview":
-        await _send_preview(bot, to_chat, extra, reply_to)
-        return 1
+    if mode in ("text", "preview"):
+        return await _send_textual(bot, to_chat, extra, reply_to)
 
     if ui == "merged" and tw.media:
         # 合一：整条一条富文本。不成（客户端 / 接口不认、URL 被拒……）就照「卡片」发，
         # 这时用户还什么都没收到，不会重复
         try:
             await bot.send_rich_message(to_chat, merged_message(extra, tw.media),
-                                        reply_parameters=_rp(reply_to))
+                                        reply_parameters=reply_params(reply_to))
             return 1
         except TelegramRetryAfter:
             raise
@@ -280,7 +285,7 @@ async def send_tweet_direct(bot: Bot, tw, extra: dict, to_chat: int,
     kw = {"caption": cap, "parse_mode": "HTML"} if cap else {}
     if markup:
         kw["reply_markup"] = markup
-    rp = _rp(reply_to)
+    rp = reply_params(reply_to)
     media = tw.media
 
     try:
@@ -339,14 +344,8 @@ async def deliver_tweet(
     说明文字在中转时就挂在第一项上了，copy 会原样带过来。
     """
     mode, ui = extra.get("mode"), extra.get("ui")
-    if mode == "text":
-        if ui in CARD_UIS:
-            return await send_card(bot, to_chat, extra, reply_to)
-        await _send_text(bot, to_chat, _body(extra), reply_to, keyboard(extra))
-        return 1
-    if mode == "preview":
-        await _send_preview(bot, to_chat, extra, reply_to)
-        return 1
+    if mode in ("text", "preview"):
+        return await _send_textual(bot, to_chat, extra, reply_to)
 
     if not relay_ids:
         raise DeliverError("中转频道里没有拿到媒体")
@@ -365,7 +364,7 @@ async def deliver_tweet(
             chat_id=to_chat, from_chat_id=relay_channel, message_id=relay_ids[0],
             caption=extra["ui_html"] if on_media else "", parse_mode="HTML",
             reply_markup=keyboard(extra) if on_media else None,
-            reply_parameters=_rp(reply_to))
+            reply_parameters=reply_params(reply_to))
         if on_media:
             return 1
         await _send_text(bot, to_chat, extra["ui_html"], markup=keyboard(extra))

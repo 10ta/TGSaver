@@ -140,13 +140,12 @@ async def test_cancel_all(freshdb):
     a = await db.add_task(42, "l1", 1, 1)
     b = await db.add_task(42, "l2", 1, 2)
     c = await db.add_task(42, "l3", 1, 3)
-    await db.update_task(a, state="running", tmp_path="/tmp/nope.bin")
+    await db.update_task(a, state="running")
     await db.update_task(b, state="relayed")
     await db.update_task(c, state="done")
 
-    n, tmps = await db.cancel_all()
+    n = await db.cancel_all()
     assert n == 2, "done 的任务不该被取消"
-    assert tmps == ["/tmp/nope.bin"]
     assert (await db.get_task(a))["state"] == "cancelled"
     assert (await db.get_task(c))["state"] == "done"
 

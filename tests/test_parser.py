@@ -1,3 +1,4 @@
+"""链接解析：各种链接形态、非法输入、nosp 标记、内部伪链接。"""
 import sys
 from pathlib import Path
 
@@ -115,7 +116,7 @@ def test_find_links_empty():
     assert find_links("") == []
 
 
-# ------------------------------------------------- 内部伪链接 (/grab)
+# ------------------------------------------------- 内部伪链接（抓取）
 
 def test_internal_username():
     from parser import make_internal

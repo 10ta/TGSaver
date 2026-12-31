@@ -4,6 +4,7 @@
 （README → README.mp4），代码再按原路径 stat / 删除就对不上：任务失败，
 每次重试都留下一个没登记的大文件。
 """
+import asyncio
 import os
 import sys
 from pathlib import Path
@@ -59,20 +60,15 @@ class _Client:
 
 
 @pytest.mark.parametrize("name", ["README", "a/b.mp4", "movie.mp4", "..", "x/../../y"])
-async def test_disk_path_ignores_remote_name(cfg, monkeypatch, name):
-    async def fake_send(client, relay, handle, spec):
-        return type("Sent", (), {"id": 5})()
-    monkeypatch.setattr(streamer, "_send", fake_send)
-
+async def test_disk_path_ignores_remote_name(cfg, name):
     msg = type("Msg", (), {"id": 123})()
     spec = streamer.MediaSpec(size=1000, file_name=name, mime_type="video/mp4",
                               attributes=[], is_photo=False, force_document=False,
                               caption="", entities=[])
     cl = _Client()
     prog = lambda phase: (lambda d, t: None)  # noqa: E731
-    sent = await streamer._via_disk(cl, msg, spec, -100, prog, 7, None)
+    await streamer._upload_via_disk(cl, msg, spec, prog, 7)
 
-    assert sent.id == 5
     assert spec.file_name == name                    # 上传用的名字不变
     assert list(cfg.tmp_dir.iterdir()) == [], "临时文件没清理"
 
@@ -83,7 +79,7 @@ async def test_upload_via_disk_cleans_up(cfg):
                               attributes=[], is_photo=False, force_document=True,
                               caption="", entities=[])
     cl = _Client()
-    await streamer._upload_via_disk(cl, msg, spec, lambda p: (lambda d, t: None), 3, None)
+    await streamer._upload_via_disk(cl, msg, spec, lambda p: (lambda d, t: None), 3)
     assert cl.uploaded_from is not None
     assert list(cfg.tmp_dir.iterdir()) == []
 
@@ -103,3 +99,25 @@ def test_clear_tmp_dir_only_removes_own_files(cfg):
 def test_clear_tmp_dir_missing_dir(cfg):
     object.__setattr__(cfg, "tmp_dir", cfg.tmp_dir / "nope")
     assert streamer.clear_tmp_dir() == 0
+
+
+async def test_cancel_mid_download_removes_file(cfg):
+    """/killall 靠取消任务来清理：下载到一半被取消，临时文件要当场删掉。"""
+    started = asyncio.Event()
+
+    class Hang(_Client):
+        async def download_media(self, msg, file=None, progress_callback=None):
+            Path(file).write_bytes(b"x")
+            started.set()
+            await asyncio.Event().wait()
+
+    msg = type("Msg", (), {"id": 9})()
+    spec = streamer.MediaSpec(size=1, file_name="a", mime_type=None, attributes=[],
+                              is_photo=False, force_document=True, caption="", entities=[])
+    t = asyncio.create_task(streamer._upload_via_disk(
+        Hang(), msg, spec, lambda p: (lambda d, t: None), 3))
+    await started.wait()
+    assert list(cfg.tmp_dir.iterdir())
+    t.cancel()
+    await asyncio.gather(t, return_exceptions=True)
+    assert list(cfg.tmp_dir.iterdir()) == []

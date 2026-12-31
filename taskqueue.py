@@ -29,7 +29,10 @@ from aiogram.exceptions import (
     TelegramNotFound,
     TelegramRetryAfter,
 )
+from aiogram.types import BufferedInputFile, FSInputFile, ReplyParameters
+from telethon import utils as tl_utils
 from telethon.errors import FloodWaitError
+from telethon.tl.types import DocumentAttributeFilename
 
 import acl
 import assemble
@@ -45,7 +48,7 @@ import rich
 import transcribe
 import tweet
 from config import CFG
-from parser import MsgRef, ParseError, batch_links, parse_link
+from parser import ParseError, batch_links, parse_link
 from session_pool import POOL, NoSession
 
 log = logging.getLogger("queue")
@@ -272,9 +275,8 @@ class Runner:
         await self.stop()
         self._active.clear()
 
-        # 3. 落库 + 清理临时文件
-        n, tmps = await db.cancel_all(owner_id)
-        freed = streamer.cleanup_orphans(tmps)
+        # 3. 落库。临时文件由各传输路径的 finally 删，stop() 返回时已经删完
+        n = await db.cancel_all(owner_id)
 
         for job in killed:
             await self._say(job, "⛔ 已被 /killall 终止")
@@ -288,10 +290,9 @@ class Runner:
         if survivors or spared:
             log.info("killall：%d 个他人任务已放回队列继续", 
                      len(survivors) + len(spared))
-        log.warning("killall：终止 %d 个进行中、%d 个排队中，清理临时文件 %d 个",
-                    len(killed), queued, freed)
+        log.warning("killall：终止 %d 个进行中、%d 个排队中", len(killed), queued)
         return {"running": len(killed), "queued": queued,
-                "marked": n, "files": freed,
+                "marked": n,
                 "spared": len(survivors) + len(spared)}
 
     # ------------------------------------------------------------ 提交
@@ -304,22 +305,16 @@ class Runner:
         job = Job(task_id, owner_id, link, chat_id, msg_id,
                   forward_to=forward_to, extra=extra)
 
-        # 转写：参数跟着任务落库，第一步（取信息、平台字幕）走慢通道
-        if (extra or {}).get("kind") == "tr":
-            job.lane = "slow"
-            await db.update_task(task_id, lane="slow", extra=json.dumps(extra))
-            job.status_msg_id = await self._say(job, "已收到，正在处理…")
-            await db.update_task(task_id, status_msg_id=job.status_msg_id)
-            await self.slow.put(job)
-            return task_id
-
-        # e-hentai 图库：要下几十张图再打包上传，直接进慢通道
-        if (extra or {}).get("kind") == "eh":
+        # 转写的第一步（取信息、平台字幕）、e-hentai 图库（要下几十张图再打包上传）
+        # 直接进慢通道，参数跟着任务落库
+        kind = (extra or {}).get("kind")
+        if kind in ("tr", "eh"):
             job.lane = "slow"
             await db.update_task(task_id, lane="slow", extra=json.dumps(extra))
             depth = self.slow.qsize()
-            job.status_msg_id = await self._say(
-                job, "已收到图库链接" + (f"，前面还有 {depth} 个任务" if depth else "，正在读取…"))
+            text = ("已收到，正在处理…" if kind == "tr" else "已收到图库链接"
+                    + (f"，前面还有 {depth} 个任务" if depth else "，正在读取…"))
+            job.status_msg_id = await self._say(job, text)
             await db.update_task(task_id, status_msg_id=job.status_msg_id)
             await self.slow.put(job)
             return task_id
@@ -457,28 +452,19 @@ class Runner:
             async with POOL.using(acl.session_user(job.owner_id)):
                 entity, msg, _ = await fetcher.probe(client, ref)
 
-        size = fetcher.media_size(msg)
-        need_disk = CFG.stream_max_size > 0 and size > CFG.stream_max_size
-
-        async def register_tmp(path: Optional[str]) -> None:
-            await db.update_task(job.task_id, tmp_path=path)
-
-        async def body() -> None:
-            relay_ch = await acl.relay_channel_for(job.owner_id)
-            async with POOL.using(acl.session_user(job.owner_id)):
-                res = await fetcher.relay(
-                    client, ref, relay_ch,
-                    on_progress=lambda *a: self._progress(job, *a),
-                    task_id=job.task_id, register_tmp=register_tmp,
-                    entity=entity, msg=msg,
-                    keep_spoiler=job.prefs.keep_spoiler,
-                )
-            await self._finish(job, res)
-
         # 落盘名额在 streamer 里拿（所有落盘路径共用），这里只给个提示
-        if need_disk and streamer.disk_busy():
+        if streamer.uses_disk(fetcher.media_size(msg)) and streamer.disk_busy():
             await self._say(job, "等待磁盘空闲…")
-        await body()
+        relay_ch = await acl.relay_channel_for(job.owner_id)
+        async with POOL.using(acl.session_user(job.owner_id)):
+            res = await fetcher.relay(
+                client, ref, relay_ch,
+                on_progress=lambda *a: self._progress(job, *a),
+                task_id=job.task_id,
+                entity=entity, msg=msg,
+                keep_spoiler=job.prefs.keep_spoiler,
+            )
+        await self._finish(job, res)
 
     # ------------------------------------------------------------ 转写（tr）
 
@@ -681,7 +667,6 @@ class Runner:
             else:
                 audio = await transcribe.fetch_audio(
                     x["url"], base.with_name(base.name + ".audio"), dl_progress)
-            await db.update_task(job.task_id, tmp_path=str(audio))
             start = done.pop()[0] if done else lo
             log.info("task=%s 音频 %s（%s），Whisper %s 从 %s 转到 %s%s", job.task_id,
                      audio.suffix, streamer.human_size(audio.stat().st_size), model,
@@ -702,7 +687,7 @@ class Runner:
                 await asyncio.gather(*saving, return_exceptions=True)
             x.update(json.loads(snapshot()))
             secs = x["secs"]
-            await db.update_task(job.task_id, tmp_path=None, extra=json.dumps(x, ensure_ascii=False))
+            await db.update_task(job.task_id, extra=json.dumps(x, ensure_ascii=False))
 
         cues = [tuple(c) for c in x["cues"]]
         if not cues:
@@ -756,7 +741,6 @@ class Runner:
 
         不记 relay_ids：那是「只差投递」的标记，记了重启后会走错路。
         """
-        from aiogram.types import BufferedInputFile
         relay = await acl.relay_channel_for(job.owner_id)
         m = await self.bot.send_document(
             relay, BufferedInputFile(text.encode("utf-8"), filename=name), caption=caption)
@@ -801,7 +785,7 @@ class Runner:
             raise ehentai.EhError(why)
         if ehentai.GROUP is None:
             raise ehentai.EhError("图库频道的评论群还没确认：看启动日志里 EH_CHANNEL 的检查结果。")
-        channel, group = CFG.eh_channel, ehentai.GROUP
+        channel = CFG.eh_channel
 
         if "g" not in x and await self._eh_from_cache(job, ref):
             log.info("task=%s eh %s：以前发过，直接复制", job.task_id, ref.gid)
@@ -825,7 +809,6 @@ class Runner:
                 await self._eh_save(job)
 
         if not x.get("post"):
-            from aiogram.types import FSInputFile
             cover = await asyncio.to_thread(ehentai.make_cover, work, files[0])
             # 不能带按钮：Telegram 不给带 inline 按钮的频道帖开评论区。
             # 评分、收藏写进说明；复制给本人时换成不带它们的说明，加上按钮
@@ -858,12 +841,7 @@ class Runner:
             x["card"] = await self._eh_card(job.request_chat_id, g, x, job.request_msg_id)
             await self._eh_save(job)
         if not x.get("zip_sent"):
-            from aiogram.types import ReplyParameters
-            for mid in x["zip"]:
-                await self.bot.copy_message(
-                    job.request_chat_id, group, mid,
-                    reply_parameters=ReplyParameters(message_id=x["card"],
-                                                     allow_sending_without_reply=True))
+            await self._eh_copy_zip(job, x["zip"], x["card"])
             x["zip_sent"] = True
             await self._eh_save(job)
         ehentai.drop_work(job.task_id)
@@ -893,15 +871,10 @@ class Runner:
         if CFG.eh_cookie and not c.get("orig"):
             return False
         g = ehentai.Gallery.from_dict(c["g"])
-        from aiogram.types import ReplyParameters
         card = None
         try:
             card = await self._eh_card(job.request_chat_id, g, c, job.request_msg_id)
-            for mid in c["zip"]:
-                await self.bot.copy_message(
-                    job.request_chat_id, ehentai.GROUP, mid,
-                    reply_parameters=ReplyParameters(message_id=card,
-                                                     allow_sending_without_reply=True))
+            await self._eh_copy_zip(job, c["zip"], card)
         except TelegramBadRequest as e:
             log.info("task=%s eh %s：以前的帖子不在了（%s），重新做", job.task_id, ref.gid, e)
             if card is not None:
@@ -915,6 +888,11 @@ class Runner:
                          orig=c.get("orig"), card=card, zip_sent=True)
         await self._eh_save(job)
         return True
+
+    async def _eh_copy_zip(self, job: Job, ids: list[int], card: int) -> None:
+        for mid in ids:
+            await self.bot.copy_message(job.request_chat_id, ehentai.GROUP, mid,
+                                        reply_parameters=sender.reply_params(card))
 
     async def _eh_download(self, job: Job, g: "ehentai.Gallery", work) -> list:
         ehentai.check_disk(g, work)
@@ -933,14 +911,11 @@ class Runner:
                        reply_to: Optional[int]) -> int:
         """把图库频道里的封面帖复制给本人：说明里的评分收藏换成按钮，
         多一个直达评论区的「浏览」按钮。"""
-        from aiogram.types import ReplyParameters
         browse = ehentai.browse_url(CFG.eh_channel, rec["post"], rec["intro"])
         m = await self.bot.copy_message(
             chat, CFG.eh_channel, rec["post"], caption=ehentai.caption_html(g),
             parse_mode="HTML", reply_markup=ehentai.keyboard(g, browse),
-            reply_parameters=(ReplyParameters(message_id=reply_to,
-                                              allow_sending_without_reply=True)
-                              if reply_to else None))
+            reply_parameters=sender.reply_params(reply_to))
         return m.message_id
 
     async def _eh_albums(self, job: Job, g: "ehentai.Gallery", work, files: list,
@@ -973,14 +948,12 @@ class Runner:
 
         user 账号没有 bot 的 50 MB 上传上限；之后照常由 bot 复制给本人。
         """
-        from telethon.tl.types import DocumentAttributeFilename
         vols = ehentai.total_volumes(files)
         ids: list[int] = []
         for i, vol in enumerate(vols, 1):
             path = CFG.tmp_dir / f"a{job.task_id}_eh{i}.zip.part"
             tag = f"（第 {i}/{len(vols)} 卷）" if len(vols) > 1 else ""
             async with streamer.disk_slot(sum(f.size for f in vol)):
-                await db.update_task(job.task_id, tmp_path=str(path))
                 try:
                     await self._say(job, f"🗜 正在打包 {len(vol)} 张图{tag}…")
                     await asyncio.to_thread(ehentai.write_zip, work, vol, path)
@@ -1002,7 +975,6 @@ class Runner:
                     ids.append(msg.id)
                 finally:
                     path.unlink(missing_ok=True)
-                    await db.update_task(job.task_id, tmp_path=None)
         return ids
 
     async def _eh_forward(self, job: Job, g: "ehentai.Gallery") -> bool:
@@ -1058,9 +1030,7 @@ class Runner:
         tw = job.tweet or await tweet.fetch(ref)
         job.tweet = tw
         if job.extra is None or job.extra.get("kind") != "tweet":
-            job.extra = tweet.plan(tw, mode=job.prefs.tweet_mode,
-                                   show=job.prefs.tweet_show(),
-                                   ui=job.prefs.ui(), layout=job.prefs.card_layout)
+            job.extra = tweet.plan(tw, mode=job.prefs.tweet_mode, **job.prefs.tweet_style())
 
         if lane == "fast" and job.extra["mode"] == "preview" \
                 and job.prefs.tweet_mode == "auto" and not job.extra.get("checked"):
@@ -1166,9 +1136,6 @@ class Runner:
         suid = acl.session_user(job.owner_id)
         relay_ch = await acl.relay_channel_for(job.owner_id)
 
-        async def register_tmp(path: Optional[str]) -> None:
-            await db.update_task(job.task_id, tmp_path=path)
-
         try:
             client = await POOL.acquire(suid)
             async with POOL.using(suid):
@@ -1186,7 +1153,7 @@ class Runner:
                                  job.task_id, e)
                         ids, _, split = await streamer.relay_web_media(
                             client, tw.media, relay_ch, caption_html=cap,
-                            task_id=job.task_id, register_tmp=register_tmp)
+                            task_id=job.task_id)
                         if split:
                             log.info("task=%s 转发副本没能成组，不转发", job.task_id)
                             await self._say(job, "⚠️ " + self._no_fw(job))
@@ -1246,9 +1213,6 @@ class Runner:
         n = len(tw.media)
         await self._say(job, f"正在中转 {n} 个媒体…" if n > 1 else "正在中转媒体…")
 
-        async def register_tmp(path: Optional[str]) -> None:
-            await db.update_task(job.task_id, tmp_path=path)
-
         suid = acl.session_user(job.owner_id)
         client = await POOL.acquire(suid)
         relay_ch = await acl.relay_channel_for(job.owner_id)
@@ -1257,7 +1221,7 @@ class Runner:
                 client, tw.media, relay_ch,
                 caption_html=job.extra["html"] if job.extra.get("caption") else None,
                 on_progress=lambda *a: self._progress(job, *a),
-                task_id=job.task_id, register_tmp=register_tmp,
+                task_id=job.task_id,
             )
         if note:
             job.extra["split"] = True      # 相册被拆开了，投递也逐条，且不 fw
@@ -1304,9 +1268,7 @@ class Runner:
                 await db.update_task(job.task_id, extra=json.dumps(job.extra))
 
             job.extra, media = tweet.plan_batch([t for _, t in take],
-                                                show=job.prefs.tweet_show(),
-                                                ui=job.prefs.ui(),
-                                                layout=job.prefs.card_layout)
+                                                **job.prefs.tweet_style())
             if rest_done:
                 job.extra = {**job.extra, "rest_done": True}
             if failed:
@@ -1343,9 +1305,6 @@ class Runner:
         client = await POOL.acquire(suid)
         relay_ch = await acl.relay_channel_for(job.owner_id)
 
-        async def register_tmp(path: Optional[str]) -> None:
-            await db.update_task(job.task_id, tmp_path=path)
-
         skipped = 0
         for i, link in enumerate(links, 1):
             if link in done:
@@ -1358,7 +1317,7 @@ class Runner:
                     res = await fetcher.relay(
                         client, parse_link(link), relay_ch,
                         on_progress=lambda *a: self._progress(job, *a),
-                        task_id=job.task_id, register_tmp=register_tmp,
+                        task_id=job.task_id,
                         keep_spoiler=job.prefs.keep_spoiler)
             except fetcher.FetchError as e:
                 log.info("task=%s 跳过 %s：%s", job.task_id, link, e)
@@ -1393,7 +1352,6 @@ class Runner:
         查不到来源（比如重启后实体缓存没了）就用 id 当名称、不带标签，
         不影响组装本身。
         """
-        from telethon import utils as tl_utils
         meta: dict[str, tuple[str, str, str]] = {}
         units = []
         for link in links:
@@ -1442,8 +1400,7 @@ class Runner:
         job.extra["checked"] = True
         if verdict == "missing":
             log.info("task=%s %s，改发原始媒体", job.task_id, why)
-            job.extra = {**tweet.plan(tw, mode="media", show=job.prefs.tweet_show(),
-                                     ui=job.prefs.ui(), layout=job.prefs.card_layout),
+            job.extra = {**tweet.plan(tw, mode="media", **job.prefs.tweet_style()),
                          "checked": True}
             await self._say(job, f"{why}，改为发送原始媒体…")
 
@@ -1462,7 +1419,7 @@ class Runner:
             job.extra = {**(job.extra or {}), "split": True}
 
         await db.update_task(
-            job.task_id, state="relayed", tmp_path=None,
+            job.task_id, state="relayed",
             bytes_moved=res.bytes_moved, error=None,
             relay_chat_id=relay_ch,
             relay_ids=json.dumps(res.message_ids),
@@ -1554,7 +1511,6 @@ class Runner:
                     break
                 try:
                     if job.status_msg_id is None:
-                        from aiogram.types import ReplyParameters
                         m = await self.bot.send_message(
                             job.request_chat_id, text,
                             reply_parameters=ReplyParameters(

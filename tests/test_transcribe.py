@@ -213,9 +213,8 @@ def test_srt_zero_length_gets_a_tick():
     assert "00:00:02,000 --> 00:00:02,010" in tr.to_srt([(2, 2, "x")])
 
 
-def test_shift_and_clip():
+def test_clip():
     cues = [(0, 2, "a"), (2, 4, "b"), (4, 6, "c")]
-    assert tr.shift(cues, 750) == [(750, 752, "a"), (752, 754, "b"), (754, 756, "c")]
     assert tr.clip(cues, 3, 4.5) == [(2, 4, "b"), (4, 6, "c")]
     assert tr.clip(cues, None, None) == cues
 
@@ -664,7 +663,7 @@ async def test_step2_whisper(runner, monkeypatch, tmp_path):
     assert name == "Cours.12-30_18-00.whisper-base.srt"
     assert body == "1\n00:12:30,000 --> 00:12:32,000\nBonjour\n"
     assert "Whisper base" in cap and "音频 5:30" in cap
-    assert runner.db[5]["state"] == "done" and runner.db[5]["tmp_path"] is None
+    assert runner.db[5]["state"] == "done"
     assert "cues" not in json.loads(runner.db[5]["extra"]), "发完就清掉断点"
     assert not list(tmp_path.iterdir()), "音频转完即删"
 
@@ -833,7 +832,7 @@ async def test_restore_puts_tr_jobs_back_in_tr_queue(runner, monkeypatch):
 
 async def test_killall_drains_tr_queue(runner, monkeypatch):
     async def cancel_all(owner):
-        return 1, []
+        return 1
     monkeypatch.setattr(taskqueue.db, "cancel_all", cancel_all)
     monkeypatch.setattr(runner, "_spawn", lambda: None, raising=False)
     await runner._trq().put(tr_job())

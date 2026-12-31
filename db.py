@@ -42,7 +42,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     state           TEXT    NOT NULL DEFAULT 'pending',  -- pending|running|relayed|done|failed|cancelled
     attempts        INTEGER NOT NULL DEFAULT 0,
     error           TEXT,
-    tmp_path        TEXT,
+    tmp_path        TEXT,                                -- 旧列，已不使用
     request_chat_id INTEGER NOT NULL,
     request_msg_id  INTEGER NOT NULL,
     status_msg_id   INTEGER,
@@ -180,13 +180,8 @@ async def upsert_user(user_id: int, **fields: Any) -> None:
     await conn().commit()
 
 
-async def list_users(status: Optional[str] = None) -> list[aiosqlite.Row]:
-    if status:
-        cur = await conn().execute(
-            "SELECT * FROM users WHERE status=? ORDER BY added_at", (status,)
-        )
-    else:
-        cur = await conn().execute("SELECT * FROM users ORDER BY added_at")
+async def list_users() -> list[aiosqlite.Row]:
+    cur = await conn().execute("SELECT * FROM users ORDER BY added_at")
     return list(await cur.fetchall())
 
 
@@ -202,10 +197,6 @@ async def bump_usage(user_id: int, nbytes: int = 0) -> None:
 
 
 # ------------------------------------------------------------------ session
-
-async def save_session(user_id: int, enc: bytes) -> None:
-    await upsert_user(user_id, session_enc=enc, session_status="ok")
-
 
 async def load_session(user_id: int) -> Optional[bytes]:
     row = await get_user(user_id)
@@ -225,16 +216,14 @@ async def clear_session(user_id: int) -> None:
 # ------------------------------------------------------------------ tasks
 
 async def add_task(owner_id: int, link: str, request_chat_id: int,
-                   request_msg_id: int, status_msg_id: Optional[int] = None,
-                   forward_to: Optional[str] = None) -> int:
+                   request_msg_id: int, forward_to: Optional[str] = None) -> int:
     t = now()
     cur = await conn().execute(
         """INSERT INTO tasks
-           (owner_id, link, request_chat_id, request_msg_id, status_msg_id,
+           (owner_id, link, request_chat_id, request_msg_id,
             forward_to, created_at, updated_at)
-           VALUES (?,?,?,?,?,?,?,?)""",
-        (owner_id, link, request_chat_id, request_msg_id, status_msg_id,
-         forward_to, t, t),
+           VALUES (?,?,?,?,?,?,?)""",
+        (owner_id, link, request_chat_id, request_msg_id, forward_to, t, t),
     )
     await conn().commit()
     return cur.lastrowid
@@ -274,8 +263,8 @@ async def recover_stuck() -> None:
     await conn().commit()
 
 
-async def cancel_all(owner_id: Optional[int] = None) -> tuple[int, list[str]]:
-    """终止所有未完成任务，返回 (条数, 需要清理的临时文件)。"""
+async def cancel_all(owner_id: Optional[int] = None) -> int:
+    """终止所有未完成任务，返回条数。"""
     where = "state IN ('pending','running','relayed')"
     args: tuple = ()
     if owner_id is not None:
@@ -283,18 +272,12 @@ async def cancel_all(owner_id: Optional[int] = None) -> tuple[int, list[str]]:
         args = (owner_id,)
 
     cur = await conn().execute(
-        f"SELECT id, tmp_path FROM tasks WHERE {where}", args)
-    rows = list(await cur.fetchall())
-    tmps = [r["tmp_path"] for r in rows if r["tmp_path"]]
-
-    await conn().execute(
-        f"""UPDATE tasks SET state='cancelled', error='用户终止',
-                             tmp_path=NULL, updated_at=?
+        f"""UPDATE tasks SET state='cancelled', error='用户终止', updated_at=?
             WHERE {where}""",
         (now(), *args),
     )
     await conn().commit()
-    return len(rows), tmps
+    return cur.rowcount
 
 
 async def queue_stats() -> dict[str, int]:

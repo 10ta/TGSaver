@@ -62,9 +62,9 @@ class Prefs:
     tweet_mode: str = "auto"
     tr_mode: str = "both"
 
-    def ui(self) -> str:
-        """推文说明样式，传给 tweet.plan / plan_batch。"""
-        return self.ui_style
+    def tweet_style(self) -> dict:
+        """推文的说明部分、样式、版式，展开传给 tweet.plan / plan_batch。"""
+        return {"show": self.tweet_show(), "ui": self.ui_style, "layout": self.card_layout}
 
     def tweet_show(self) -> tweet.Show:
         """推文说明里放哪几部分。"""
@@ -79,6 +79,9 @@ class Prefs:
                           via=self.cap_via)
 
 
+# 轮换的选项：键 -> 按顺序轮换的取值
+CHOICES = {"ui_style": UI_STYLES, "card_layout": CARD_LAYOUTS,
+           "tweet_mode": TWEET_MODES, "tr_mode": TR_MODES}
 CAP_KEYS = ("cap_text", "cap_source", "cap_name", "cap_via")
 BOOL_KEYS = ("keep_spoiler", *CAP_KEYS, "tg_source", "pack_delete")
 # 改过名的旧键 → 新键。库里存的、聊天里旧按钮上的都按新键处理
@@ -99,7 +102,7 @@ def _decode(raw) -> Prefs:
     except (TypeError, ValueError):
         log.warning("设置数据损坏，按默认值处理")
         return base
-    names = {f.name: f.type for f in fields(Prefs)}
+    names = {f.name for f in fields(Prefs)}
     data = dict(data or {}) if isinstance(data, dict) else {}
     for old, new in RENAMED.items():
         if old in data:
@@ -112,19 +115,7 @@ def _decode(raw) -> Prefs:
     for k, v in data.items():
         if k not in names:
             continue                        # 已废弃的项，忽略
-        if k == "tweet_mode":
-            if v in TWEET_MODES:
-                clean[k] = v
-        elif k == "ui_style":
-            if v in UI_STYLES:
-                clean[k] = v
-        elif k == "card_layout":
-            if v in CARD_LAYOUTS:
-                clean[k] = v
-        elif k == "tr_mode":
-            if v in TR_MODES:
-                clean[k] = v
-        elif isinstance(v, bool):
+        if v in CHOICES[k] if k in CHOICES else isinstance(v, bool):
             clean[k] = v
     return replace(base, **clean)
 
@@ -203,19 +194,10 @@ def keyboard(p: Prefs, last_forward: str | None, tr: bool = False) -> InlineKeyb
 
 def toggle(p: Prefs, key: str) -> dict:
     """按下某个按钮后要改的项。认不出的键返回空。"""
-    if key == "tweet_mode":
-        i = TWEET_MODES.index(p.tweet_mode)
-        return {"tweet_mode": TWEET_MODES[(i + 1) % len(TWEET_MODES)]}
-    if key == "tr_mode":
-        i = TR_MODES.index(p.tr_mode)
-        return {"tr_mode": TR_MODES[(i + 1) % len(TR_MODES)]}
-    if key == "card_layout":
-        i = CARD_LAYOUTS.index(p.card_layout)
-        return {"card_layout": CARD_LAYOUTS[(i + 1) % len(CARD_LAYOUTS)]}
-    if key in ("ui_style", "rich_ui"):      # rich_ui：聊天里旧面板上的按钮
-        i = UI_STYLES.index(p.ui_style)
-        return {"ui_style": UI_STYLES[(i + 1) % len(UI_STYLES)]}
-    key = RENAMED.get(key, key)
+    key = "ui_style" if key == "rich_ui" else RENAMED.get(key, key)   # 聊天里旧面板上的按钮
+    if key in CHOICES:
+        opts = CHOICES[key]
+        return {key: opts[(opts.index(getattr(p, key)) + 1) % len(opts)]}
     if key in BOOL_KEYS:
         return {key: not getattr(p, key)}
     return {}

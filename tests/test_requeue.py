@@ -102,7 +102,7 @@ async def test_killall_cancels_waiting_jobs_in_scope(runner, monkeypatch):
         return None
 
     async def cancel_all(owner_id=None):
-        return 0, []
+        return 0
 
     monkeypatch.setattr(runner, "stop", noop, raising=False)
     monkeypatch.setattr(runner, "_spawn", lambda: None, raising=False)

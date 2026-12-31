@@ -159,13 +159,6 @@ class SessionPool:
         self._retiring.add(asyncio.create_task(later()))
         self._retiring = {t for t in self._retiring if not t.done()}
 
-    async def invalidate(self, user_id: int) -> None:
-        async with self._guard:
-            e = self._entries.pop(user_id, None)
-            if e:
-                await self._drop(user_id, e)
-        await db.mark_session_invalid(user_id)
-
     async def logout(self, user_id: int) -> None:
         """真正从 Telegram 服务端撤销这个 session，而不只是本地删除。"""
         try:

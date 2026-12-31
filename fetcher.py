@@ -196,7 +196,6 @@ async def relay(
     relay_channel: int,
     on_progress: Optional[Callable[..., Any]] = None,
     task_id: Optional[int] = None,
-    register_tmp: Optional[Callable[[Optional[str]], Any]] = None,
     entity: Any = None,
     msg: Optional[Message] = None,
     keep_spoiler: bool = False,
@@ -213,7 +212,7 @@ async def relay(
 
     group = [msg] if ref.single else await load_album(client, entity, msg)
     res = await _move(client, ref, relay_channel, entity, msg, group,
-                      on_progress, task_id, register_tmp)
+                      on_progress, task_id)
 
     keep = keep_spoiler and not ref.force_reupload
     if spoiler.involved(group):
@@ -224,8 +223,7 @@ async def relay(
 
 
 async def _move(client, ref: MsgRef, relay_channel: int, entity: Any,
-                msg: Message, group: list, on_progress, task_id,
-                register_tmp) -> Relayed:
+                msg: Message, group: list, on_progress, task_id) -> Relayed:
     is_album = len(group) > 1
     protected = is_protected(entity, msg)
 
@@ -267,9 +265,9 @@ async def _move(client, ref: MsgRef, relay_channel: int, entity: Any,
     if is_album and all(m.media is not None for m in group):
         ids, total, album_note = await streamer.relay_protected_album(
             client, group, relay_channel,
-            on_progress=on_progress, task_id=task_id, register_tmp=register_tmp,
+            on_progress=on_progress, task_id=task_id,
         )
-        path = "C" if _used_disk(max((media_size(m) for m in group), default=0)) else "B"
+        path = "C" if streamer.uses_disk(max((media_size(m) for m in group), default=0)) else "B"
         keep_album = not album_note
         note = " ".join(x for x in (note, album_note) if x).strip()
         log.info("路径%s 相册转存 %s x%d -> %s (%s)", path, ref, len(group),
@@ -293,13 +291,13 @@ async def _move(client, ref: MsgRef, relay_channel: int, entity: Any,
 
         ids, nbytes = await streamer.relay_protected(
             client, m, relay_channel,
-            on_progress=wrapped, task_id=task_id, register_tmp=register_tmp,
+            on_progress=wrapped, task_id=task_id,
         )
         all_ids.extend(ids)
         total += nbytes
         biggest = max(biggest, nbytes)
 
-    path = "C" if _used_disk(biggest) else "B"
+    path = "C" if streamer.uses_disk(biggest) else "B"
     if is_album:
         note = (note + " " if note else "") + \
                "这组消息含非媒体项，已逐条转存，未能保持相册分组。"
@@ -307,7 +305,3 @@ async def _move(client, ref: MsgRef, relay_channel: int, entity: Any,
              streamer.human_size(total))
     return Relayed(all_ids, False, path, total, note.strip(), split=is_album)
 
-
-def _used_disk(size: int) -> bool:
-    from config import CFG
-    return CFG.stream_max_size > 0 and size > CFG.stream_max_size

@@ -132,6 +132,6 @@ async def test_protected_photo_relays():
 async def test_protected_photo_album_upload():
     cl = Client()
     spec = streamer.inspect_media(_msg())
-    handle = await streamer._upload_one(cl.c, _msg(), spec, PEER,
-                                        lambda phase: None, None, None)
+    handle = await streamer._upload_one(cl.c, _msg(), spec,
+                                        lambda phase: None, None)
     assert handle.size == HEAVY and spec.size == HEAVY

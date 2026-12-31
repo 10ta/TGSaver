@@ -511,7 +511,7 @@ async def test_relay_merged_becomes_album_and_card():
 
 def test_ui_style_cycle_and_migration():
     p = prefs.Prefs()
-    assert p.ui() == "rich"
+    assert p.ui_style == "rich"
     assert prefs.toggle(p, "ui_style") == {"ui_style": "merged"}
     assert prefs.toggle(prefs.Prefs(ui_style="merged"), "ui_style") == {"ui_style": "classic"}
     assert prefs.toggle(prefs.Prefs(ui_style="classic"), "ui_style") == {"ui_style": "rich"}

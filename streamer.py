@@ -34,6 +34,7 @@ from telethon.errors import (
     FilePartMissingError,
     FloodWaitError,
 )
+from telethon.extensions import html as tl_html
 from telethon.tl.functions.upload import SaveBigFilePartRequest, SaveFilePartRequest
 from telethon.tl.functions.messages import (
     SendMediaRequest,
@@ -50,6 +51,7 @@ from telethon.tl.types import (
     InputFileBig,
     InputMediaUploadedDocument,
     InputMediaUploadedPhoto,
+    InputMediaWebPage,
     InputSingleMedia,
     Message,
     MessageMediaDocument,
@@ -261,7 +263,6 @@ async def relay_protected(
     relay_channel: int,
     on_progress: Optional[Callable[[str, int, int, float], Any]] = None,
     task_id: Optional[int] = None,
-    register_tmp: Optional[Callable[[Optional[str]], Any]] = None,
 ) -> tuple[list[int], int]:
     """把一条受保护消息搬进中转频道，返回 (中转侧 message_id 列表, 字节数)。"""
     spec = inspect_media(msg)
@@ -275,26 +276,29 @@ async def relay_protected(
     spec.thumb = await fetch_thumb(client, msg)
     if not spec.is_photo:
         spec.read_part = _tg_reader(client, msg.document)
-    use_disk = CFG.stream_max_size > 0 and spec.size > CFG.stream_max_size
+    prog = _progress(on_progress, time.monotonic(), spec)
+    log.info("转存 %s (%s)", spec.file_name, _hs(spec.size))
+    handle = await _upload_one(client, msg, spec, prog, task_id)
+    sent = await _send(client, relay_channel, handle, spec)
+    ids = [m.id for m in (sent if isinstance(sent, list) else [sent])]
+    return ids, spec.size
 
-    started = time.monotonic()
 
-    def _prog(phase: str):
+def _progress(on_progress, started: float, spec: Optional[MediaSpec], *pos: int):
+    """造出 prog(阶段) -> 进度回调。顺带告诉看门狗还在动；pos 是 (第几个, 共几个)。"""
+    def prog(phase: str):
         def cb(done: int, total: int) -> None:
             touch()
             if on_progress:
-                on_progress(phase, done, total or spec.size,
-                            time.monotonic() - started)
+                on_progress(phase, done, total or (spec.size if spec else 0),
+                            time.monotonic() - started, *pos)
         return cb
+    return prog
 
-    if use_disk:
-        sent = await _via_disk(client, msg, spec, relay_channel,
-                               _prog, task_id, register_tmp)
-    else:
-        sent = await _via_stream(client, msg, spec, relay_channel, _prog)
 
-    ids = [m.id for m in (sent if isinstance(sent, list) else [sent])]
-    return ids, spec.size
+def uses_disk(size: int) -> bool:
+    """这么大的受保护文件走不走落盘路径。"""
+    return 0 < CFG.stream_max_size < size
 
 
 async def _upload_photo(client, msg, spec: MediaSpec, prog) -> Any:
@@ -314,54 +318,6 @@ async def _upload_photo(client, msg, spec: MediaSpec, prog) -> Any:
     spec.read_part = _bytes_reader(data)
     return await client.upload_file(data, file_name=spec.file_name,
                                     progress_callback=prog("上传"))
-
-
-async def _via_stream(client, msg, spec: MediaSpec, relay: int, prog) -> Any:
-    log.info("流式转存 %s (%s)", spec.file_name, _hs(spec.size))
-    if spec.is_photo:
-        handle = await _upload_photo(client, msg, spec, prog)
-        return await _send(client, relay, handle, spec)
-    media = msg.document
-    async with _DownloadStream(
-        client, media, spec.size, spec.file_name, prog("下载")
-    ) as stream:
-        handle = await client.upload_file(
-            stream,
-            file_size=spec.size,
-            file_name=spec.file_name,
-            progress_callback=prog("上传"),
-        )
-    return await _send(client, relay, handle, spec)
-
-
-async def _via_disk(client, msg, spec: MediaSpec, relay: int, prog,
-                    task_id, register_tmp) -> Any:
-    async with disk_slot(spec.size):
-        return await _via_disk_locked(client, msg, spec, relay, prog,
-                                      task_id, register_tmp)
-
-
-async def _via_disk_locked(client, msg, spec: MediaSpec, relay: int, prog,
-                           task_id, register_tmp) -> Any:
-    path = tmp_path("t", task_id, msg.id)
-    if register_tmp:
-        await _maybe_await(register_tmp(str(path)))
-    log.info("落盘转存 %s (%s) -> %s", spec.file_name, _hs(spec.size), path)
-    try:
-        await client.download_media(msg, file=str(path),
-                                    progress_callback=prog("下载"))
-        spec.size = path.stat().st_size      # 分块大小按实际文件算，补传时要对得上
-        handle = await client.upload_file(
-            str(path), file_name=spec.file_name, progress_callback=prog("上传")
-        )
-        return await _send(client, relay, handle, spec)
-    finally:
-        try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            log.warning("临时文件删除失败: %s", path)
-        if register_tmp:
-            await _maybe_await(register_tmp(None))
 
 
 # --------------------------------------------------------------- 补传丢失的分块
@@ -475,11 +431,6 @@ async def _send(client, relay: int, handle, spec: MediaSpec):
     return await with_resave(client, handle, spec, call)
 
 
-async def _maybe_await(v: Any) -> None:
-    if hasattr(v, "__await__"):
-        await v
-
-
 # --------------------------------------------------------------- 由 user 账号生成
 
 async def send_text_message(client: TelegramClient, peer: int, html_text: str,
@@ -493,10 +444,6 @@ async def send_text_message(client: TelegramClient, peer: int, html_text: str,
     还要大图，得把 InputMediaWebPage 当作媒体用 sendMedia 发。
     invert_media 把预览放到正文上方。
     """
-    from telethon.extensions import html as tl_html
-    from telethon.tl.functions.messages import SendMediaRequest
-    from telethon.tl.types import InputMediaWebPage
-
     text, ents = tl_html.parse(html_text)
     if preview_url:
         res = await client(SendMediaRequest(
@@ -528,8 +475,6 @@ async def send_external_media(client: TelegramClient, items: list[WebMedia],
     相册时说明和格式实体都按「每项一份」给齐：只给一份扁平的实体列表的话，
     Telethon 会把它当成第 1 项的，其余各项拿到 None，内部 `for ent in None` 崩掉。
     """
-    from telethon.extensions import html as tl_html
-
     caption, ents = tl_html.parse(caption_html) if caption_html else ("", [])
     ids: list[int] = []
     try:
@@ -566,12 +511,10 @@ async def _send_external_runs(client, items, peer, caption, ents, ids) -> None:
 # --------------------------------------------------------------- 相册整组
 
 async def _upload_one(client: TelegramClient, msg: Message, spec: MediaSpec,
-                      relay: int, prog, task_id, register_tmp) -> Any:
+                      prog, task_id) -> Any:
     """把一条消息的媒体传上去，返回可用于发送的 InputFile 句柄。"""
-    use_disk = CFG.stream_max_size > 0 and spec.size > CFG.stream_max_size
-    if use_disk:
-        return await _upload_via_disk(client, msg, spec, prog,
-                                      task_id, register_tmp)
+    if uses_disk(spec.size):
+        return await _upload_via_disk(client, msg, spec, prog, task_id)
     if spec.is_photo:
         return await _upload_photo(client, msg, spec, prog)
     async with _DownloadStream(
@@ -583,32 +526,17 @@ async def _upload_one(client: TelegramClient, msg: Message, spec: MediaSpec,
         )
 
 
-async def _upload_via_disk(client, msg, spec: MediaSpec, prog,
-                           task_id, register_tmp) -> Any:
+async def _upload_via_disk(client, msg, spec: MediaSpec, prog, task_id) -> Any:
     async with disk_slot(spec.size):
-        return await _upload_via_disk_locked(client, msg, spec, prog,
-                                             task_id, register_tmp)
-
-
-async def _upload_via_disk_locked(client, msg, spec: MediaSpec, prog,
-                                  task_id, register_tmp) -> Any:
-    path = tmp_path("t", task_id, msg.id)
-    if register_tmp:
-        await _maybe_await(register_tmp(str(path)))
-    log.info("落盘转存 %s (%s)", spec.file_name, _hs(spec.size))
-    try:
-        await client.download_media(msg, file=str(path),
-                                    progress_callback=prog("下载"))
-        spec.size = path.stat().st_size
-        return await client.upload_file(
-            str(path), file_name=spec.file_name, progress_callback=prog("上传"))
-    finally:
+        path = tmp_path("t", task_id, msg.id)
         try:
+            await client.download_media(msg, file=str(path),
+                                        progress_callback=prog("下载"))
+            spec.size = path.stat().st_size      # 分块大小按实际文件算，补传时要对得上
+            return await client.upload_file(
+                str(path), file_name=spec.file_name, progress_callback=prog("上传"))
+        finally:
             path.unlink(missing_ok=True)
-        except OSError:
-            log.warning("临时文件删除失败: %s", path)
-        if register_tmp:
-            await _maybe_await(register_tmp(None))
 
 
 def attrs_kind(attrs: list) -> Optional[str]:
@@ -693,7 +621,6 @@ async def relay_protected_album(
     relay_channel: int,
     on_progress: Optional[Callable[..., Any]] = None,
     task_id: Optional[int] = None,
-    register_tmp: Optional[Callable[[Optional[str]], Any]] = None,
 ) -> tuple[list[int], int, str]:
     """把一整组受保护的相册搬进中转频道，保持分组。
 
@@ -720,17 +647,10 @@ async def relay_protected_album(
     started = time.monotonic()
     handles = []
     for i, (m, s) in enumerate(zip(msgs, specs)):
-        def _prog(phase: str, _i=i):
-            def cb(done: int, tot: int) -> None:
-                touch()
-                if on_progress:
-                    on_progress(phase, done, tot or s.size,
-                                time.monotonic() - started, _i + 1, len(msgs))
-            return cb
         log.info("相册 %d/%d 转存 %s (%s)", i + 1, len(msgs),
                  s.file_name, _hs(s.size))
-        handles.append(await _upload_one(client, m, s, relay_channel,
-                                         _prog, task_id, register_tmp))
+        handles.append(await _upload_one(
+            client, m, s, _progress(on_progress, started, s, i + 1, len(msgs)), task_id))
 
     total = sum(s.size for s in specs)   # 照片的确切大小下载后才知道
     ids, note = await send_handles_as_album(
@@ -776,37 +696,15 @@ def http_session():
     )
 
 
-ALBUM_LIMIT = 10
-# 进不了相册、只能单独发的媒体。Telegram 会把含动图的相册整组拒掉
-# （MEDIA_INVALID），客户端也不允许把 GIF 放进相册。
-SOLO_KINDS = frozenset({"gif"})
+def album_runs(kinds: list[str]) -> list[list[int]]:
+    """网络媒体按相册规则切段：图和视频连续的拼一起，动图单独成段并把前后隔开。
 
-
-def album_runs(kinds: list[str], limit: int = ALBUM_LIMIT) -> list[list[int]]:
-    """把一串媒体按相册规则切段，返回每段的下标。顺序保持不变。
-
-    图和视频连续的拼成一个相册（最多 limit 项）；动图单独成段，
-    并把前后隔开。只有 1 项的段就是一条普通消息。
+    Telegram 会把含动图的相册整组拒掉（MEDIA_INVALID），客户端也不允许把 GIF 放进相册。
 
     >>> album_runs(["photo", "gif", "photo", "video"])
     [[0], [1], [2, 3]]
     """
-    runs: list[list[int]] = []
-    cur: list[int] = []
-    for i, k in enumerate(kinds):
-        if k in SOLO_KINDS:
-            if cur:
-                runs.append(cur)
-                cur = []
-            runs.append([i])
-            continue
-        cur.append(i)
-        if len(cur) == limit:
-            runs.append(cur)
-            cur = []
-    if cur:
-        runs.append(cur)
-    return runs
+    return kind_runs([None if k == "gif" else "visual" for k in kinds])
 
 
 def _web_spec(item: WebMedia, idx: int, size: int) -> MediaSpec:
@@ -849,7 +747,7 @@ async def _fetch_small(http, url: Optional[str], name: str) -> Optional[io.Bytes
 
 
 async def _upload_web(client: TelegramClient, http, item: WebMedia, idx: int,
-                      prog, task_id, register_tmp) -> tuple[Any, MediaSpec]:
+                      prog, task_id) -> tuple[Any, MediaSpec]:
     """下载一个网络媒体并传到 Telegram，返回 (句柄, 规格)。
 
     有 Content-Length 就走有界管道边下边传，零磁盘；
@@ -875,8 +773,6 @@ async def _upload_web(client: TelegramClient, http, item: WebMedia, idx: int,
             # 大小未知：先拿到落盘名额，边写边看，写到超出剩余空间就停
             async with disk_slot(0) as free:
                 path = tmp_path("w", task_id, idx)
-                if register_tmp:
-                    await _maybe_await(register_tmp(str(path)))
                 try:
                     got = 0
                     with open(path, "wb") as f:
@@ -898,8 +794,6 @@ async def _upload_web(client: TelegramClient, http, item: WebMedia, idx: int,
                         progress_callback=prog("上传"))
                 finally:
                     path.unlink(missing_ok=True)
-                    if register_tmp:
-                        await _maybe_await(register_tmp(None))
 
     spec.read_part = _http_reader(item.url)
     if not spec.is_photo:
@@ -914,7 +808,6 @@ async def relay_web_media(
     caption_html: Optional[str] = None,
     on_progress: Optional[Callable[..., Any]] = None,
     task_id: Optional[int] = None,
-    register_tmp: Optional[Callable[[Optional[str]], Any]] = None,
 ) -> tuple[list[int], int, str]:
     """把一组网络媒体搬进中转频道。
 
@@ -930,22 +823,15 @@ async def relay_web_media(
     handles, specs, total = [], [], 0
     async with http_session() as http:
         for i, item in enumerate(items):
-            def _prog(phase: str, _i=i):
-                def cb(done: int, tot: int) -> None:
-                    touch()
-                    if on_progress:
-                        on_progress(phase, done, tot or 0,
-                                    time.monotonic() - started, _i + 1, len(items))
-                return cb
             log.info("网络媒体 %d/%d %s", i + 1, len(items), item.kind)
-            h, sp = await _upload_web(client, http, item, i, _prog,
-                                      task_id, register_tmp)
+            h, sp = await _upload_web(
+                client, http, item, i,
+                _progress(on_progress, started, None, i + 1, len(items)), task_id)
             handles.append(h)
             specs.append(sp)
             total += sp.size
 
     if caption_html:
-        from telethon.extensions import html as tl_html
         specs[0].caption, specs[0].entities = tl_html.parse(caption_html)
 
     # 按相册规则分段：图和视频拼相册，动图单独发。顺序不变，
@@ -1206,18 +1092,4 @@ def clear_tmp_dir() -> int:
             n += 1
         except OSError as e:
             log.warning("临时文件删除失败 %s: %s", f, e)
-    return n
-
-
-def cleanup_orphans(paths: list[str]) -> int:
-    """启动时清理崩溃遗留的临时文件。"""
-    n = 0
-    for p in paths:
-        try:
-            f = Path(p)
-            if f.is_file():
-                f.unlink()
-                n += 1
-        except OSError:
-            pass
     return n

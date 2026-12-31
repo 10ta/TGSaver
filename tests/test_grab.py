@@ -20,7 +20,7 @@ os.environ.setdefault("SECRET_KEY", Fernet.generate_key().decode())
 
 import pytest  # noqa: E402
 
-from bot import GrabSpec, old_syntax_hint, parse_grab_command as C  # noqa: E402
+from bot import GrabSpec, parse_grab_command as C  # noqa: E402
 
 
 def _p(text):
@@ -162,29 +162,10 @@ def test_message_links_not_swallowed(text):
     assert C(text) is None
 
 
-# ================================================================ 旧写法提示
-
-@pytest.mark.parametrize("text,frag", [
-    ("t.me/c/2703619907/124 4632-4638", "t.me/c/2703619907/124/4632-4638"),
-    ("https://t.me/c/2703619907/124 4632", "https://t.me/c/2703619907/124/4632"),
-    ("@example_bot 5", "t.me/example_bot"),
-    (">example_bot 5", ".example_bot"),
-    ("123456789 3", "t.me/c/123456789"),
-])
-def test_old_syntax_gets_a_hint(text, frag):
-    assert frag in old_syntax_hint(text)
-
-
-@pytest.mark.parametrize("text", ["hello 2024", "2024", "在吗", "", "t.me/a_bot 1",
-                                  "https://x.com/a/status/12 2024"])
-def test_no_hint_for_normal_text(text):
-    assert old_syntax_hint(text) is None
-
-
 def test_do_grab_passes_forward_target():
     """抓取时写的 fw 必须传下去。"""
     src = (Path(__file__).resolve().parent.parent / "bot.py").read_text()
-    body = src[src.index("async def do_grab"):src.index('@router.message(Command("grab"))')]
+    body = src[src.index("async def do_grab"):src.index('@router.message(Command("killall"))')]
     calls = body.count("RUNNER.submit(")
     assert calls >= 1 and body.count("forward_to=fw_to") == calls
 
@@ -192,7 +173,7 @@ def test_do_grab_passes_forward_target():
 def test_do_grab_has_no_separate_delivery_branch():
     """统一后只有一种交付：一条原样发，多条拼相册，都是一个任务。"""
     src = (Path(__file__).resolve().parent.parent / "bot.py").read_text()
-    body = src[src.index("async def do_grab"):src.index('@router.message(Command("grab"))')]
+    body = src[src.index("async def do_grab"):src.index('@router.message(Command("killall"))')]
     assert body.count("RUNNER.submit(") == 1
     assert "is_legacy" not in src and "GRAB_MAX" not in src
 

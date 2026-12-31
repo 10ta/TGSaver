@@ -158,7 +158,7 @@ def make_internal(peer: str | int, msg_id: int) -> str:
     """生成内部伪链接。
 
     私聊（含与 bot 的对话）没有 t.me 链接，Telegram 只为公开频道和
-    超级群生成。/grab 用这个形式把私聊消息喂进同一套队列，
+    超级群生成。抓取用这个形式把私聊消息喂进同一套队列，
     下游的传输、投递逻辑完全复用，不需要任何分支。
     """
     return f"{INTERNAL_SCHEME}p/{peer}/{msg_id}"
@@ -273,14 +273,6 @@ def _tail(seg: list[str], thread_q: Optional[int]) -> tuple[Optional[int], int]:
     if len(nums) == 1:
         return thread_q, nums[0]
     return nums[0], nums[1]
-
-
-_INTERNAL_RE = re.compile(r"tgsaver://p/\S+")
-
-
-def find_internal_links(text: str) -> list[str]:
-    """找出文本里的所有内部伪链接。多于一个说明是抓取组装任务。"""
-    return _INTERNAL_RE.findall(text or "")
 
 
 def batch_links(text: str) -> list[str]:

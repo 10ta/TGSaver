@@ -70,11 +70,6 @@ def test_every_listed_command_actually_exists():
         assert cmd in registered, f"菜单列了 /{cmd} 但没有对应的处理函数"
 
 
-def test_grab_not_in_menu():
-    """/grab 只是别名，主推的是直接发 t.me/对话名，不占菜单位置。"""
-    assert "grab" not in {c for c, _ in ALL}
-
-
 def test_owner_menu_is_superset():
     """机主菜单 = 公开 + 管理，普通功能不能漏。"""
     full = {c for c, _ in menu.PUBLIC + menu.OWNER_ONLY}

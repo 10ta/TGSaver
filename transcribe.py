@@ -354,11 +354,6 @@ def foreign_summary(cues: list[Cue]) -> str:
     return f"外语 {sum(counts.values())} 句（{parts}）"
 
 
-def shift(cues: list[Cue], offset: float) -> list[Cue]:
-    """加回起始偏移：只转了一段时，时间轴要和原视频对得上。"""
-    return [(c[0] + offset, c[1] + offset, *c[2:]) for c in cues]
-
-
 def clip(cues: list[Cue], start: Optional[float], end: Optional[float]) -> list[Cue]:
     """只留和 [start, end) 有重叠的条目，时间不动（仍是原视频时间轴）。"""
     if start is None:

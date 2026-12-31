@@ -72,21 +72,18 @@ async def test_album_members_take_turns_on_disk(cfg):
     """相册 / 批量组装走的 _upload_via_disk 也要排队，不能同时落盘。"""
     cl = _SlowClient(cfg.tmp_dir)
     msgs = [type("Msg", (), {"id": i})() for i in range(3)]
-    await asyncio.gather(*(streamer._upload_via_disk(cl, m, _spec(), _prog, 1, None)
+    await asyncio.gather(*(streamer._upload_via_disk(cl, m, _spec(), _prog, 1)
                            for m in msgs))
     assert cl.peak == 1
     assert list(cfg.tmp_dir.iterdir()) == []
 
 
-async def test_single_and_album_share_the_slot(cfg, monkeypatch):
-    async def fake_send(client, relay, handle, spec):
-        return type("Sent", (), {"id": 1})()
-    monkeypatch.setattr(streamer, "_send", fake_send)
+async def test_single_and_album_share_the_slot(cfg):
     cl = _SlowClient(cfg.tmp_dir)
     a, b = type("Msg", (), {"id": 1})(), type("Msg", (), {"id": 2})()
     await asyncio.gather(
-        streamer._via_disk(cl, a, _spec(), -100, _prog, 1, None),
-        streamer._upload_via_disk(cl, b, _spec(), _prog, 2, None))
+        streamer._upload_via_disk(cl, a, _spec(), _prog, 1),
+        streamer._upload_via_disk(cl, b, _spec(), _prog, 2))
     assert cl.peak == 1
 
 
@@ -95,7 +92,7 @@ async def test_not_enough_space_fails_before_writing(cfg, monkeypatch):
     cl = _SlowClient(cfg.tmp_dir)
     with pytest.raises(streamer.TransferError, match="磁盘空间不足"):
         await streamer._upload_via_disk(cl, type("Msg", (), {"id": 1})(), _spec(1000),
-                                        _prog, 1, None)
+                                        _prog, 1)
     assert cl.peak == 0
     assert list(cfg.tmp_dir.iterdir()) == []
 
@@ -132,7 +129,7 @@ async def test_unknown_size_web_media_stops_when_disk_runs_out(cfg, monkeypatch)
     item = streamer.WebMedia(kind="video", url="https://example.com/v.mp4")
     http = _Http([b"x" * 1000] * 5)       # 5000 字节，余量只有 2500
     with pytest.raises(streamer.TransferError, match="磁盘空间不足"):
-        await streamer._upload_web(object(), http, item, 0, _prog, 1, None)
+        await streamer._upload_web(object(), http, item, 0, _prog, 1)
     assert list(cfg.tmp_dir.iterdir()) == []
 
 
@@ -143,6 +140,6 @@ async def test_unknown_size_web_media_fits(cfg):
             return object()
     item = streamer.WebMedia(kind="photo", url="https://example.com/p.jpg")
     handle, spec = await streamer._upload_web(Up(), _Http([b"x" * 1000] * 3), item, 0,
-                                              _prog, 1, None)
+                                              _prog, 1)
     assert spec.size == 3000
     assert list(cfg.tmp_dir.iterdir()) == []

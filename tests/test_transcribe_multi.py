@@ -52,11 +52,10 @@ def test_srt_multi():
         "4\n00:00:04,000 --> 00:00:06,000\nHola amigos\n")
 
 
-def test_foreign_summary_and_shift():
+def test_foreign_summary():
     cues = [(0, 1, "a"), (1, 2, "", "en", "x"), (2, 3, "", "en", "y"), (3, 4, "", "es", "z")]
     assert tr.foreign_summary(cues) == "外语 3 句（en×2, es×1）"
     assert tr.foreign_summary(cues[:1]) == "外语 0 句"
-    assert tr.shift([(1, 2, "t", "en", "o")], 10) == [(11, 12, "t", "en", "o")]
 
 
 # ================================================================ 子进程协议

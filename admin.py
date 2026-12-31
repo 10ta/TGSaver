@@ -17,7 +17,6 @@ import acl
 import db
 import streamer
 from config import CFG
-from session_pool import POOL
 
 log = logging.getLogger("admin")
 router = Router(name="admin")
