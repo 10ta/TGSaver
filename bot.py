@@ -33,6 +33,7 @@ import acl
 import admin
 import db
 import ehentai
+import fetcher
 import forward
 import menu
 import pack
@@ -416,7 +417,8 @@ async def _scan_items(client, entity, need: int,
     kw = {"reply_to": topic} if topic else {}
     async for msg in client.iter_messages(entity, limit=GRAB_SCAN, **kw):
         picked.scanned += 1
-        if msg.media is None or isinstance(msg, MessageService):
+        # 只带链接预览的是文字消息，不算媒体
+        if isinstance(msg, MessageService) or fetcher.is_text(msg):
             continue
         gid = getattr(msg, "grouped_id", None)
         if gid is not None:

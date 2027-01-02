@@ -1305,7 +1305,7 @@ class Runner:
         client = await POOL.acquire(suid)
         relay_ch = await acl.relay_channel_for(job.owner_id)
 
-        skipped = 0
+        skipped, reasons = 0, []
         for i, link in enumerate(links, 1):
             if link in done:
                 skipped += 0 if done[link] else 1
@@ -1319,10 +1319,13 @@ class Runner:
                         on_progress=lambda *a: self._progress(job, *a),
                         task_id=job.task_id,
                         keep_spoiler=job.prefs.keep_spoiler)
-            except fetcher.FetchError as e:
+            except (fetcher.FetchError, streamer.TransferError) as e:
+                # 一条搬不了（没有文件、超过大小上限…）不能连累其余的
                 log.info("task=%s 跳过 %s：%s", job.task_id, link, e)
                 done[link] = []
                 skipped += 1
+                if str(e) not in reasons:
+                    reasons.append(str(e))
             else:
                 done[link] = list(res.message_ids)
                 moved += res.bytes_moved
@@ -1330,7 +1333,7 @@ class Runner:
             await db.update_task(job.task_id, extra=json.dumps(job.extra))
 
         if not any(done.get(link) for link in links):
-            raise fetcher.FetchError(f"{len(links)} 条全部取不到。")
+            raise fetcher.FetchError("\n".join([f"{len(links)} 条全部取不到。", *reasons]))
 
         await self._say(job, "正在组装…")
         async with POOL.using(suid):
@@ -1339,7 +1342,7 @@ class Runner:
                 client, relay_ch, units, show=job.prefs.tg_show())
         split = note == assemble.SPLIT_NOTE
         if skipped:
-            note = f"{note} 其中 {skipped} 条取不到。".strip()
+            note = "\n".join([f"{note} 其中 {skipped} 条取不到。".strip(), *reasons])
 
         await self._finish(job, fetcher.Relayed(
             final, len(final) > 1, "B", moved, note, split=split))

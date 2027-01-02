@@ -313,3 +313,104 @@ async def test_no_scan_note_when_enough():
     sp = C("t.me/c/2703619907/124 1 2")[0]
     _, missing, why = await bot._resolve_picks(c, object(), sp)
     assert missing == [] and why == ""
+
+
+def _link_msg(mid):
+    """带链接预览的文字消息：media 不是空的，但没有文件。"""
+    return TT.Message(id=mid, peer_id=TT.PeerChannel(1),
+                      date=datetime.now(timezone.utc), message="https://example.com",
+                      media=TT.MessageMediaWebPage(webpage=TT.WebPageEmpty(id=1)))
+
+
+@pytest.mark.asyncio
+async def test_link_preview_is_not_media():
+    import bot
+    c = ScanClient(recent=[_msg(9), _link_msg(8), _msg(7)])
+    r = await bot._scan_items(c, object(), 10)
+    assert [m.id for m in r] == [9, 7] and r.scanned == 3
+
+
+# ---------------------------------------------------------------- 搬不了的那一条
+
+@pytest.mark.asyncio
+async def test_protected_link_preview_is_sent_as_text():
+    """受保护对话里带链接预览的文字：按文字重发，不能报「没有可转存的媒体」。"""
+    import fetcher
+    from parser import parse_link
+    sent = []
+
+    class C2:
+        async def send_message(self, peer, text, **kw):
+            sent.append((text, kw["link_preview"]))
+            return _msg(501)
+
+    entity = type("E", (), {"noforwards": True})()
+    res = await fetcher.relay(C2(), parse_link("https://t.me/durov/8"), -100,
+                              entity=entity, msg=_link_msg(8))
+    assert res.message_ids == [501] and sent == [("https://example.com", True)]
+
+
+@pytest.fixture
+def batch(monkeypatch):
+    """只留组装循环本身；bad 里的消息 id 搬运时报错。"""
+    import contextlib
+
+    import fetcher
+    import streamer
+    import taskqueue
+    r = taskqueue.Runner.__new__(taskqueue.Runner)
+    r.bad, r.result, r.units = set(), None, None
+
+    async def noop(*a, **k):
+        return None
+
+    async def relay(client, ref, *a, **k):
+        if ref.msg_id in r.bad:
+            raise streamer.TransferError("这条消息没有可转存的媒体")
+        return fetcher.Relayed([ref.msg_id + 1000], False, "B", 10)
+
+    async def units(client, links, done):
+        return [i for link in links for i in done[link]]
+
+    async def compose(client, peer, ids, show=None):
+        return ids, ""
+
+    async def finish(job, res):
+        r.result = res
+
+    @contextlib.asynccontextmanager
+    async def using(uid):
+        yield
+
+    monkeypatch.setattr(taskqueue, "POOL", type("P", (), {
+        "acquire": staticmethod(noop), "using": staticmethod(using)}))
+    monkeypatch.setattr(taskqueue.acl, "relay_channel_for", noop)
+    monkeypatch.setattr(taskqueue.db, "update_task", noop)
+    monkeypatch.setattr(taskqueue.fetcher, "relay", relay)
+    monkeypatch.setattr(taskqueue.assemble, "compose", compose)
+    monkeypatch.setattr(r, "_say", noop, raising=False)
+    monkeypatch.setattr(r, "_grab_units", units, raising=False)
+    monkeypatch.setattr(r, "_finish", finish, raising=False)
+    return r
+
+
+def _batch_job(*ids):
+    from taskqueue import Job
+    return Job(1, 42, " ".join(f"tgsaver://p/5/{i}" for i in ids), 1, 1)
+
+
+@pytest.mark.asyncio
+async def test_one_bad_item_does_not_sink_the_batch(batch):
+    batch.bad = {2}
+    await batch._run_grab_batch(_batch_job(3, 2, 1))
+    assert batch.result.message_ids == [1001, 1003]
+    assert "其中 1 条取不到" in batch.result.note
+    assert "没有可转存的媒体" in batch.result.note
+
+
+@pytest.mark.asyncio
+async def test_all_bad_items_fail_with_reason(batch):
+    import fetcher
+    batch.bad = {1, 2}
+    with pytest.raises(fetcher.FetchError, match="(?s)2 条全部取不到.*没有可转存的媒体"):
+        await batch._run_grab_batch(_batch_job(1, 2))

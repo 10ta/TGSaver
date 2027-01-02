@@ -22,7 +22,12 @@ from telethon.errors import (
     UsernameNotOccupiedError,
 )
 from telethon.tl.functions.messages import GetDiscussionMessageRequest
-from telethon.tl.types import Message, MessageService, PeerChannel
+from telethon.tl.types import (
+    Message,
+    MessageMediaWebPage,
+    MessageService,
+    PeerChannel,
+)
 
 import spoiler
 import streamer
@@ -185,6 +190,19 @@ async def probe(client: TelegramClient, ref: MsgRef) -> tuple[Any, Message, bool
     return entity, msg, is_protected(entity, msg)
 
 
+def is_text(msg: Message) -> bool:
+    """纯文字消息。链接预览在 Telethon 里也算 media，但没有文件可搬。"""
+    return msg.media is None or isinstance(msg.media, MessageMediaWebPage)
+
+
+async def _send_text(client: TelegramClient, peer: int, msg: Message) -> int:
+    sent = await client.send_message(
+        peer, msg.message or "(空消息)",
+        formatting_entities=msg.entities or None,
+        link_preview=msg.media is not None)
+    return sent.id
+
+
 def media_size(msg: Message) -> int:
     f = getattr(msg, "file", None)
     return int(getattr(f, "size", 0) or 0) if f else 0
@@ -251,18 +269,13 @@ async def _move(client, ref: MsgRef, relay_channel: int, entity: Any,
             protected = True
 
     # ---------- 路径 B / C ----------
-    if msg.media is None:
+    if is_text(msg):
         # 纯文字的受保护消息：不需要搬运字节，直接重发文本
-        sent = await client.send_message(
-            relay_channel,
-            msg.message or "(空消息)",
-            formatting_entities=msg.entities or None,
-            link_preview=False,
-        )
-        return Relayed([sent.id], False, "B", 0, note)
+        return Relayed([await _send_text(client, relay_channel, msg)],
+                       False, "B", 0, note)
 
     # 整组都是媒体 -> 手工组装相册，保持分组
-    if is_album and all(m.media is not None for m in group):
+    if is_album and not any(is_text(m) for m in group):
         ids, total, album_note = await streamer.relay_protected_album(
             client, group, relay_channel,
             on_progress=on_progress, task_id=task_id,
@@ -278,11 +291,8 @@ async def _move(client, ref: MsgRef, relay_channel: int, entity: Any,
     total = 0
     biggest = 0
     for i, m in enumerate(group):
-        if m.media is None:
-            sent = await client.send_message(
-                relay_channel, m.message or "",
-                formatting_entities=m.entities or None, link_preview=False)
-            all_ids.append(sent.id)
+        if is_text(m):
+            all_ids.append(await _send_text(client, relay_channel, m))
             continue
 
         def wrapped(phase, done, tot, elapsed, _i=i):
